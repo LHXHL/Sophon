@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -352,6 +353,55 @@ func (s *Service) validateProjectFindingID(
 		return nil, fmt.Errorf("finding_id 不属于当前项目")
 	}
 	return finding, nil
+}
+
+func (s *Service) validateProjectFindingOrDraftReference(
+	ctx context.Context,
+	projectID string,
+	userID string,
+	findingID string,
+	expectedAssetID string,
+	expectedHypothesisID string,
+) (string, bool, error) {
+	findingID = strings.TrimSpace(findingID)
+	if findingID == "" {
+		return "", false, fmt.Errorf("finding_id 不能为空")
+	}
+	finding, err := s.db.GetVulnerability(ctx, findingID, userID)
+	if err == nil && finding != nil {
+		if finding.ProjectID != projectID {
+			return "", false, fmt.Errorf("finding_id 不属于当前项目")
+		}
+		return finding.ID, false, nil
+	}
+	draft, draftErr := s.db.GetVulnerabilityReportDraft(ctx, findingID, userID)
+	if draftErr != nil || draft == nil || draft.ProjectID != projectID {
+		return "", false, fmt.Errorf("finding_id 不属于当前项目，也不是本项目的漏洞草稿")
+	}
+	if expectedHypothesisID != "" && draft.HypothesisID != "" &&
+		!strings.EqualFold(strings.TrimSpace(expectedHypothesisID), draft.HypothesisID) {
+		return "", false, fmt.Errorf("漏洞草稿不属于当前 hypothesis")
+	}
+	var payload database.Vulnerability
+	if err := json.Unmarshal([]byte(draft.Payload), &payload); err != nil {
+		return "", false, fmt.Errorf("漏洞草稿内容损坏")
+	}
+	if expectedAssetID != "" && payload.AssetID != "" &&
+		!strings.EqualFold(strings.TrimSpace(expectedAssetID), strings.TrimSpace(payload.AssetID)) {
+		return "", false, fmt.Errorf("漏洞草稿不属于当前资产")
+	}
+	if strings.TrimSpace(draft.VulnerabilityID) != "" {
+		return strings.TrimSpace(draft.VulnerabilityID), false, nil
+	}
+	switch strings.ToLower(strings.TrimSpace(draft.Status)) {
+	case database.VulnerabilityDraftStatusPending,
+		database.VulnerabilityDraftStatusProcessing,
+		database.VulnerabilityDraftStatusPendingRetry,
+		database.VulnerabilityDraftStatusPendingReview:
+		return draft.ID, true, nil
+	default:
+		return "", false, fmt.Errorf("漏洞草稿当前状态 %s 不能作为 confirmed 引用", draft.Status)
+	}
 }
 
 func (s *Service) validateCampaignAssetScope(ctx context.Context, assetID string) error {

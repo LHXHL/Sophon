@@ -163,7 +163,7 @@ func reserveRunSubagent(ctx context.Context) error {
 func newSubAgentRunner(service *Service) *subAgentRunner {
 	limit := service.configSnapshot().AgentSubagentConcurrency
 	if limit <= 0 {
-		limit = 2
+		limit = 3
 	}
 	return &subAgentRunner{service: service, sem: make(chan struct{}, limit)}
 }
@@ -183,7 +183,9 @@ func (r *subAgentRunner) instruction(ctx context.Context) string {
 	instruction := subAgentPrompt + subagentModeGuidance(ctx) +
 		projectWritebackGuidance + untrustedContextGuidance
 	if info, ok := execctx.Subagent(ctx); ok && strings.EqualFold(strings.TrimSpace(info.Kind), "worker") {
-		instruction += service.workerBudgetGuidance()
+		instruction += service.workerBudgetGuidance(ctx)
+	} else if ok && strings.EqualFold(strings.TrimSpace(info.Kind), "planner") {
+		instruction += service.plannerBudgetGuidance(ctx)
 	}
 	if service.hasActiveZhiziLease(ctx) {
 		instruction += zhiziExecutionPriorityGuidance("")
@@ -557,6 +559,7 @@ func (r *subAgentRunner) runWithOptions(
 	workerFocus string,
 	skills []string,
 ) (result string, runErr error) {
+	ctx = r.service.contextWithResolvedWorkProfile(ctx)
 	if err := reserveRunSubagent(ctx); err != nil {
 		return "", err
 	}
@@ -573,6 +576,9 @@ func (r *subAgentRunner) runWithOptions(
 	prompt = strings.TrimSpace(prompt)
 	if prompt == "" {
 		return "", fmt.Errorf("任务描述不能为空")
+	}
+	if profile, ok := execctx.WorkProfile(ctx); ok {
+		prompt = renderExecWorkProfileBrief(profile, agentKind) + "\n\n" + prompt
 	}
 	if focus := normalizeWorkerFocus(workerFocus); focus != "" {
 		prompt = "本次 Worker 工作身份：" + focus +
@@ -617,6 +623,14 @@ func (r *subAgentRunner) runWithOptions(
 	if strings.EqualFold(strings.TrimSpace(agentKind), "worker") {
 		cfg := service.configSnapshot()
 		duration := time.Duration(cfg.AgentSubagentMaxDuration) * time.Second
+		maxCalls := cfg.AgentSubagentMaxToolCalls
+		_, profileBudget := service.runtimeBudgetForContext(ctx)
+		if profileBudget.WorkerMinutes > 0 {
+			duration = time.Duration(profileBudget.WorkerMinutes) * time.Minute
+		}
+		if profileBudget.WorkerToolCalls > 0 {
+			maxCalls = profileBudget.WorkerToolCalls
+		}
 		if duration <= 0 {
 			duration = 30 * time.Minute
 		}
@@ -625,7 +639,13 @@ func (r *subAgentRunner) runWithOptions(
 		ctx = workerCtx
 		info.CPUSeconds = cfg.AgentSubagentMaxCPUSeconds
 		info.MaxProcesses = cfg.AgentSubagentMaxProcesses
-		ctx = withWorkerBudget(ctx, cfg, workerCancel)
+		ctx = withWorkerBudgetLimits(
+			ctx,
+			cfg,
+			workerCancel,
+			maxCalls,
+			int(duration/time.Second),
+		)
 	}
 	ctx = execctx.WithSubagent(ctx, info)
 	switch strings.ToLower(strings.TrimSpace(info.Kind)) {
@@ -770,10 +790,6 @@ func (r *subAgentRunner) runWithOptions(
 		return "", fmt.Errorf("创建渗透子 Agent 失败: %w", err)
 	}
 
-	runner := adk.NewRunner(ctx, adk.RunnerConfig{
-		Agent:           chatAgent,
-		EnableStreaming: true,
-	})
 	messages := []*schema.Message{schema.UserMessage(prompt)}
 	usage := newUsageTracker(
 		service.db,
@@ -785,7 +801,6 @@ func (r *subAgentRunner) runWithOptions(
 		service.configSnapshot().LLMModel,
 	)
 	usage.budget = runTokenBudgetFromContext(ctx)
-	iter := runner.Run(ctx, messages)
 	emitProgress := func(event Event) error {
 		if progress, ok := execctx.Progress(ctx); ok {
 			return progress(event.Type, event.Message, event.Data)
@@ -793,40 +808,28 @@ func (r *subAgentRunner) runWithOptions(
 		return nil
 	}
 
-	var capture runCapture
-	for {
-		event, ok := iter.Next()
-		if !ok {
-			break
+	capture, runErr := service.runAgentWithStreamFallback(
+		ctx,
+		chatAgent,
+		messages,
+		usage,
+		emitProgress,
+	)
+	if capture == nil {
+		capture = &runCapture{}
+	}
+	if runErr != nil {
+		if runTokenBudgetFromContext(ctx).exceeded() {
+			return capture.finalText(), errRunTokenBudgetExhausted
 		}
-		if event.Err != nil {
-			if runTokenBudgetFromContext(ctx).exceeded() {
-				return capture.finalText(), errRunTokenBudgetExhausted
-			}
-			if isMaxIterationsError(event.Err) {
-				final := maxIterationsResult(&capture, maxIterations)
-				r.mu.Lock()
-				r.lastReply = final
-				r.mu.Unlock()
-				return final, nil
-			}
-			return capture.finalText(), event.Err
+		if isMaxIterationsError(runErr) {
+			final := maxIterationsResult(capture, maxIterations)
+			r.mu.Lock()
+			r.lastReply = final
+			r.mu.Unlock()
+			return final, nil
 		}
-		if event.Output == nil || event.Output.MessageOutput == nil {
-			continue
-		}
-		if err := service.consumeMessage(
-			ctx,
-			usage,
-			event.Output.MessageOutput,
-			&capture,
-			emitProgress,
-		); err != nil {
-			if runTokenBudgetFromContext(ctx).exceeded() {
-				return capture.finalText(), errRunTokenBudgetExhausted
-			}
-			return capture.finalText(), err
-		}
+		return capture.finalText(), runErr
 	}
 
 	final := capture.finalText()
@@ -1016,7 +1019,7 @@ func newSubAgentTools(service *Service) []tool.BaseTool {
 				if err != nil {
 					return "", err
 				}
-				_, _, projectID, err := service.currentProject(ctx)
+				_, userID, projectID, err := service.currentProject(ctx)
 				if err != nil {
 					return "", err
 				}
@@ -1030,14 +1033,27 @@ func newSubAgentTools(service *Service) []tool.BaseTool {
 				if database.IsProjectTestResultTerminal(hypothesis.Status) {
 					return "", fmt.Errorf("测试假设已经结束，不能重复执行")
 				}
-				prompt := service.hypothesisWorkerPrompt(ctx, *hypothesis)
+				if err := service.ensureWorkProfileForIntent(ctx, userID, projectID, hypothesis); err != nil {
+					return "", err
+				}
+				workerCtx := execctx.WithAssetID(ctx, hypothesis.AssetID)
+				workerCtx = workProfileContext(
+					workerCtx,
+					service.resolveWorkProfileForHypothesis(*hypothesis),
+				)
+				profile := service.resolveWorkProfileForHypothesis(*hypothesis)
+				releaseResource, err := service.acquireResourceSlot(workerCtx, profile.ResourceClass)
+				if err != nil {
+					return "", err
+				}
+				prompt := service.hypothesisWorkerPrompt(workerCtx, *hypothesis)
 				focus := normalizeWorkerFocus(request.WorkerFocus)
 				agentName := "Worker"
 				if focus != "" {
 					agentName = focus
 				}
-				return runner.runWithOptions(
-					ctx,
+				result, runErr := runner.runWithOptions(
+					workerCtx,
 					prompt,
 					subagentModeExecute,
 					"",
@@ -1048,6 +1064,8 @@ func newSubAgentTools(service *Service) []tool.BaseTool {
 					focus,
 					skills,
 				)
+				releaseResource()
+				return result, runErr
 			},
 		},
 	}
@@ -1071,6 +1089,16 @@ func (s *Service) hypothesisWorkerPrompt(
 		orDefaultProjectToolValue(hypothesis.ExecutionState, hypothesis.Status),
 		orDefaultProjectToolValue(hypothesis.OutcomeState, "unknown"),
 	)
+	if phase := strings.TrimSpace(hypothesis.AnalysisPhase); phase != "" {
+		prompt += "\n审计阶段：" + phase
+	}
+	if len(hypothesis.Requires) > 0 {
+		prompt += "\n已满足的前置 Fact key：" + strings.Join(hypothesis.Requires, "、")
+	}
+	if len(hypothesis.Produces) > 0 {
+		prompt += "\n预期产出 Fact key：" + strings.Join(hypothesis.Produces, "、") +
+			"；形成有效结论后使用 project_record_fact 按对应 key 写回，intent_id 使用上方意图 id，并提供 evidence 与 confidence；无证据不得伪造"
+	}
 	if len(preclaimed) > 0 && preclaimed[0] {
 		prompt += "\n该假设已由平台 Worker 调度器原子领取为 running，不要再调用 project_start_hypothesis；完成后必须写回 project_complete_hypothesis 终态。"
 	}
@@ -1090,6 +1118,12 @@ func (s *Service) prepareCoordinatedMission(ctx context.Context) (bool, error) {
 	if projectID == "" {
 		return false, nil
 	}
+	s.ensureMissionTargetAssets(
+		ctx,
+		execctx.UserID(ctx),
+		projectID,
+		execution.Plan.PentestTargets,
+	)
 	handoff, err := s.db.ReassignOrphanedProjectHypothesesToConversation(
 		ctx,
 		projectID,
@@ -1194,21 +1228,23 @@ func (s *Service) runCoordinatedMissionLoop(
 		return false, fmt.Errorf("协调任务缺少后台编排句柄")
 	}
 	plannerRounds := 0
-	workers := s.configSnapshot().AgentSubagentConcurrency
-	if workers <= 0 {
-		workers = 2
-	}
-	if workers > 16 {
-		workers = 16
-	}
+	workers := coordinatedWorkerLimit(s.configSnapshot().AgentSubagentConcurrency)
 	workerCtx, cancelWorkers := context.WithCancel(ctx)
+	projectArtifactOnly := missionUsesProjectArtifactWork(execution)
+	workerCtx = withProjectArtifactWork(workerCtx, projectArtifactOnly)
 	var (
 		workerWG  sync.WaitGroup
 		workerMu  sync.Mutex
 		workerErr error
 	)
+	workerFatal := make(chan error, 1)
 	setWorkerErr := func(err error) {
 		if err == nil || ctx.Err() != nil {
+			return
+		}
+		if !isGlobalLLMError(err) {
+			log.Printf("agent orchestrator: Worker 槽位遇到可重试错误，将由监督器补位: %v", err)
+			handle.signalPlanner()
 			return
 		}
 		workerMu.Lock()
@@ -1216,6 +1252,10 @@ func (s *Service) runCoordinatedMissionLoop(
 			workerErr = err
 		}
 		workerMu.Unlock()
+		select {
+		case workerFatal <- err:
+		default:
+		}
 		handle.signalPlanner()
 	}
 	workersStarted := false
@@ -1225,7 +1265,14 @@ func (s *Service) runCoordinatedMissionLoop(
 			workerWG.Add(1)
 			go func() {
 				defer workerWG.Done()
-				s.runCoordinatedWorkerLoop(workerCtx, projectID, name, handle, setWorkerErr)
+				runCoordinatedWorkerSlot(
+					workerCtx,
+					handle,
+					coordinatedWorkerRestartDelay,
+					func(slotCtx context.Context) {
+						s.runCoordinatedWorkerLoop(slotCtx, projectID, name, handle, setWorkerErr)
+					},
+				)
 			}()
 		}
 		workersStarted = true
@@ -1234,6 +1281,16 @@ func (s *Service) runCoordinatedMissionLoop(
 		cancelWorkers()
 		workerWG.Wait()
 	}()
+	if projectArtifactOnly {
+		if err := s.releaseAssetFocusForArtifactStage(
+			ctx,
+			projectID,
+			execctx.ConversationID(ctx),
+			execctx.UserID(ctx),
+		); err != nil {
+			return false, err
+		}
+	}
 	var currentFocus *database.ProjectAssetWork
 	deferredAssets := make(map[string]bool)
 	defer func() {
@@ -1248,6 +1305,7 @@ func (s *Service) runCoordinatedMissionLoop(
 			execctx.UserID(ctx),
 			currentFocus.AssetID,
 			execctx.ConversationID(ctx),
+			currentFocus.LeaseOwner,
 			database.AssetWorkQueued,
 			"编排结束，释放资产焦点",
 		)
@@ -1258,12 +1316,28 @@ func (s *Service) runCoordinatedMissionLoop(
 			"编排结束释放资产焦点",
 		)
 	}()
+	resumeNextAsset := func() error {
+		if projectArtifactOnly {
+			return nil
+		}
+		next, err := s.coordinatedAssetFocus(ctx, projectID, deferredAssets)
+		if err != nil {
+			return err
+		}
+		if next == nil {
+			return nil
+		}
+		currentFocus = next
+		handle.signalPlanner()
+		return nil
+	}
 
 	heartbeatInterval := coordinatedPlannerHeartbeat
 	if heartbeatInterval <= 0 {
 		heartbeatInterval = 5 * time.Minute
 	}
 	firstPlannerRound := true
+	triageAttempted := map[string]bool{}
 	for {
 		if firstPlannerRound {
 			firstPlannerRound = false
@@ -1271,6 +1345,8 @@ func (s *Service) runCoordinatedMissionLoop(
 			select {
 			case <-ctx.Done():
 				return false, ctx.Err()
+			case err := <-workerFatal:
+				return false, err
 			case <-handle.plannerChannel():
 			case <-time.After(heartbeatInterval):
 				if _, projectErr := s.db.GetActiveProject(
@@ -1299,9 +1375,36 @@ func (s *Service) runCoordinatedMissionLoop(
 			case <-ctx.Done():
 				debounce.Stop()
 				return false, ctx.Err()
+			case err := <-workerFatal:
+				debounce.Stop()
+				return false, err
 			case <-handle.plannerChannel():
 			case <-debounce.C:
 				break debounceLoop
+			}
+		}
+		pendingTriage, triageErr := s.db.ListAssetsNeedingHTTPTriage(
+			ctx,
+			projectID,
+			execctx.UserID(ctx),
+			200,
+		)
+		if triageErr != nil {
+			return false, fmt.Errorf("读取待 HTTP Triage 资产失败: %w", triageErr)
+		}
+		if len(pendingTriage) > 0 {
+			batchKey := assetTriageBatchKey(pendingTriage)
+			if !triageAttempted[batchKey] {
+				triageAttempted[batchKey] = true
+				if err := s.runAssetHTTPTriageBatch(ctx, projectID, pendingTriage); err != nil {
+					if isGlobalLLMError(err) {
+						return false, s.observeLLMError(err)
+					}
+					log.Printf("asset HTTP triage failed: %v", err)
+				}
+				handle.signalPlanner()
+				handle.signalWorkers()
+				continue
 			}
 		}
 		triggers, err := s.db.DrainPendingAgentTriggers(
@@ -1321,13 +1424,25 @@ func (s *Service) runCoordinatedMissionLoop(
 			defer cancel()
 			_ = s.db.ReleaseAgentTriggers(releaseCtx, triggerIDs)
 		}
-		assetFocus, focusErr := s.coordinatedAssetFocus(ctx, projectID, deferredAssets)
-		if focusErr != nil {
-			releaseTriggers()
-			return false, focusErr
+		s.pruneDeferredAssets(ctx, projectID, deferredAssets)
+		var assetFocus *database.ProjectAssetWork
+		if !projectArtifactOnly {
+			var focusErr error
+			assetFocus, focusErr = s.coordinatedAssetFocus(ctx, projectID, deferredAssets)
+			if focusErr != nil {
+				releaseTriggers()
+				return false, focusErr
+			}
 		}
 		currentFocus = assetFocus
 		countActive := func() (int, error) {
+			if projectArtifactOnly {
+				return s.db.CountActiveAssetlessProjectHypothesesForConversation(
+					ctx,
+					projectID,
+					execctx.ConversationID(ctx),
+				)
+			}
 			if assetFocus != nil {
 				return s.db.CountActiveProjectHypothesesForConversationAsset(
 					ctx,
@@ -1361,26 +1476,54 @@ func (s *Service) runCoordinatedMissionLoop(
 		if assetFocus != nil {
 			plannerCtx = execctx.WithAssetID(ctx, assetFocus.AssetID)
 			task += coordinatedAssetFocusTask(*assetFocus)
+			profile := s.resolveWorkProfileForWork(assetFocus)
+			task += renderWorkProfileBrief(profile)
+			plannerCtx = workProfileContext(plannerCtx, profile)
 		} else {
-			task += "\n\n【资产工作队列】\n当前没有可领取的授权资产工作项。仅处理项目级 Goal 或等待用户补充授权。"
+			profile := s.resolveWorkProfileForMission(execution)
+			task += "\n\n【项目级工作】\n当前执行源码、二进制或项目级工作，不领取网络资产焦点。"
+			task += renderWorkProfileBrief(profile)
+			plannerCtx = workProfileContext(plannerCtx, profile)
 		}
-		if !workersStarted && beforeActive > 0 {
+		if !workersStarted {
 			startWorkers()
 			handle.signalWorkers()
 		}
-		if _, err := s.runCoordinatedPlannerWithRetry(plannerCtx, task); err != nil {
+		plannerInterruptCtx, cancelPlanner := context.WithCancelCause(plannerCtx)
+		plannerDone := make(chan error, 1)
+		go func() {
+			_, plannerRunErr := s.runCoordinatedPlannerWithRetry(plannerInterruptCtx, task)
+			plannerDone <- plannerRunErr
+		}()
+		var plannerErr error
+		select {
+		case plannerErr = <-plannerDone:
+		case fatalErr := <-workerFatal:
+			cancelPlanner(fatalErr)
+			plannerErr = <-plannerDone
+			if !isGlobalLLMError(plannerErr) {
+				plannerErr = fatalErr
+			}
+		case <-ctx.Done():
+			cancelPlanner(ctx.Err())
+			<-plannerDone
 			releaseTriggers()
-			if isGlobalLLMError(err) {
-				return false, s.observeLLMError(err)
+			return false, ctx.Err()
+		}
+		cancelPlanner(nil)
+		if plannerErr != nil {
+			releaseTriggers()
+			if beforeActive == 0 && isGlobalLLMError(plannerErr) {
+				return false, s.observeLLMError(plannerErr)
 			}
 			if beforeActive == 0 {
-				return false, fmt.Errorf("Planner 第 %d 轮规划失败: %w", plannerRounds+1, err)
+				return false, fmt.Errorf("Planner 第 %d 轮规划失败: %w", plannerRounds+1, plannerErr)
 			}
 			log.Printf(
 				"agent orchestrator: Planner 第 %d 轮失败，已有 %d 条可执行假设，Worker 继续运行: %v",
 				plannerRounds+1,
 				beforeActive,
-				err,
+				plannerErr,
 			)
 		} else {
 			completeCtx, completeCancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
@@ -1391,6 +1534,22 @@ func (s *Service) runCoordinatedMissionLoop(
 			}
 			plannerRounds++
 			coordinatedStateFromContext(ctx).markPlannerReady()
+			if handle.leaseOwner != "" {
+				healthCtx, healthCancel := context.WithTimeout(ctx, 3*time.Second)
+				if _, err := s.db.MarkAgentOrchestrationHealthy(
+					healthCtx,
+					execctx.ConversationID(ctx),
+					handle.leaseOwner,
+					handle.controlVersion,
+				); err != nil {
+					log.Printf(
+						"agent orchestrator: 重置模型退避计数失败 conversation=%s: %v",
+						execctx.ConversationID(ctx),
+						err,
+					)
+				}
+				healthCancel()
+			}
 		}
 		if !workersStarted {
 			startWorkers()
@@ -1403,6 +1562,43 @@ func (s *Service) runCoordinatedMissionLoop(
 		}
 		if afterActive == 0 {
 			if assetFocus != nil {
+				exhausted, budgetReason, budgetErr := s.assetFocusBudgetStatus(
+					ctx,
+					projectID,
+					assetFocus.AssetID,
+				)
+				if budgetErr != nil {
+					return false, budgetErr
+				}
+				if exhausted {
+					if _, pauseErr := s.db.PauseRunningProjectHypothesesForConversation(
+						ctx,
+						projectID,
+						execctx.ConversationID(ctx),
+						"budget_exhausted: 资产探索预算耗尽，保留为可恢复测试债务",
+					); pauseErr != nil {
+						return false, fmt.Errorf("暂停预算耗尽假设失败: %w", pauseErr)
+					}
+					if _, releaseErr := s.releaseAssetAfterRound(
+						ctx,
+						projectID,
+						execctx.UserID(ctx),
+						assetFocus.AssetID,
+						execctx.ConversationID(ctx),
+						assetFocus.LeaseOwner,
+						"budget_exhausted",
+						budgetReason,
+					); releaseErr != nil {
+						return false, fmt.Errorf("释放预算耗尽资产失败: %w", releaseErr)
+					}
+					deferredAssets[assetFocus.AssetID] = true
+					assetFocus = nil
+					currentFocus = nil
+					if err := resumeNextAsset(); err != nil {
+						return false, fmt.Errorf("立即切换下一资产失败: %w", err)
+					}
+					continue
+				}
 				closeout, closeoutErr := s.db.AssetCloseoutStatus(
 					ctx,
 					projectID,
@@ -1419,6 +1615,7 @@ func (s *Service) runCoordinatedMissionLoop(
 						execctx.UserID(ctx),
 						assetFocus.AssetID,
 						execctx.ConversationID(ctx),
+						assetFocus.LeaseOwner,
 						"资产关闭门禁通过",
 					); completeErr == nil {
 						s.auditAssetWork(
@@ -1429,6 +1626,9 @@ func (s *Service) runCoordinatedMissionLoop(
 						)
 						assetFocus = nil
 						currentFocus = nil
+						if err := resumeNextAsset(); err != nil {
+							return false, fmt.Errorf("立即切换下一资产失败: %w", err)
+						}
 						continue
 					}
 				}
@@ -1436,21 +1636,24 @@ func (s *Service) runCoordinatedMissionLoop(
 				if missing == "" {
 					missing = "资产关闭门禁未通过"
 				}
-				if releaseErr := s.db.ReleaseProjectAssetWork(
+				if _, releaseErr := s.releaseAssetAfterRound(
 					ctx,
 					projectID,
 					execctx.UserID(ctx),
 					assetFocus.AssetID,
 					execctx.ConversationID(ctx),
-					database.AssetWorkNeedsFollowup,
+					assetFocus.LeaseOwner,
+					"closeout_not_met",
 					missing,
 				); releaseErr != nil {
 					return false, fmt.Errorf("释放待跟进资产失败: %w", releaseErr)
 				}
 				deferredAssets[assetFocus.AssetID] = true
-				s.auditAssetWork(ctx, "asset_work.needs_followup", assetFocus.AssetID, missing)
 				assetFocus = nil
 				currentFocus = nil
+				if err := resumeNextAsset(); err != nil {
+					return false, fmt.Errorf("立即切换下一资产失败: %w", err)
+				}
 				continue
 			}
 			if !s.projectHasOpenGoals(ctx, projectID) {
@@ -1482,16 +1685,150 @@ func (s *Service) runCoordinatedMissionLoop(
 	}
 }
 
+func (s *Service) releaseAssetFocusForArtifactStage(
+	ctx context.Context,
+	projectID string,
+	conversationID string,
+	userID string,
+) error {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	work, err := s.db.GetActiveProjectAssetWorkForConversation(
+		ctx,
+		projectID,
+		userID,
+		conversationID,
+	)
+	if err != nil || work == nil {
+		return err
+	}
+	expectedOwner := coordinatedAssetLeaseOwner(ctx, conversationID)
+	if work.LeaseOwner != "" && work.LeaseOwner != expectedOwner {
+		return fmt.Errorf("资产焦点由其他运行持有，不能切换到源码/二进制阶段")
+	}
+	if err := s.db.ReleaseProjectAssetWork(
+		ctx,
+		projectID,
+		userID,
+		work.AssetID,
+		conversationID,
+		work.LeaseOwner,
+		database.AssetWorkQueued,
+		"阶段切换到源码或二进制任务，释放 Web 资产焦点",
+	); err != nil {
+		return fmt.Errorf("释放 Web 资产焦点失败: %w", err)
+	}
+	s.auditAssetWork(
+		ctx,
+		"asset_work.artifact_stage_release",
+		work.AssetID,
+		"阶段切换到源码或二进制任务，资产重新排队",
+	)
+	return nil
+}
+
 const (
-	coordinatedPlannerHeartbeat = 5 * time.Minute
-	coordinatedTriggerDebounce  = 750 * time.Millisecond
-	coordinatedPlannerAttempts  = 3
-	coordinatedPlannerRetryBase = 500 * time.Millisecond
-	coordinatedAssetLeaseTTL    = 30 * time.Minute
-	workerStreamAttempts        = 3
-	workerStreamRetryBase       = time.Second
-	workerExecutionMaxAttempts  = 8
+	coordinatedPlannerHeartbeat  = 5 * time.Minute
+	coordinatedTriggerDebounce   = 750 * time.Millisecond
+	coordinatedWorkerRestartBase = time.Second
+	coordinatedWorkerRestartMax  = 30 * time.Second
+	coordinatedPlannerAttempts   = 3
+	coordinatedPlannerRetryBase  = 500 * time.Millisecond
+	coordinatedAssetLeaseTTL     = 30 * time.Minute
+	workerStreamAttempts         = 3
+	workerStreamRetryBase        = time.Second
+	workerExecutionMaxAttempts   = 8
 )
+
+func coordinatedWorkerLimit(configured int) int {
+	if configured <= 0 {
+		return 3
+	}
+	if configured > 16 {
+		return 16
+	}
+	return configured
+}
+
+func coordinatedAssetLeaseOwner(ctx context.Context, conversationID string) string {
+	leaseOwner := strings.TrimSpace(conversationID)
+	if runID := strings.TrimSpace(execctx.RunID(ctx)); runID != "" {
+		leaseOwner += ":" + runID
+	}
+	return leaseOwner
+}
+
+func (s *Service) pruneDeferredAssets(
+	ctx context.Context,
+	projectID string,
+	deferredAssets map[string]bool,
+) {
+	if s == nil || s.db == nil || len(deferredAssets) == 0 {
+		return
+	}
+	items, err := s.db.ListProjectAssetWork(
+		ctx,
+		projectID,
+		strings.TrimSpace(execctx.UserID(ctx)),
+	)
+	if err != nil {
+		log.Printf("agent orchestrator: 刷新延后资产状态失败: %v", err)
+		return
+	}
+	for _, item := range items {
+		if item.WorkState == database.AssetWorkQueued ||
+			item.WorkState == database.AssetWorkReopened {
+			delete(deferredAssets, item.AssetID)
+		}
+	}
+}
+
+func coordinatedWorkerRestartDelay(attempt int) time.Duration {
+	if attempt <= 1 {
+		return coordinatedWorkerRestartBase
+	}
+	delay := coordinatedWorkerRestartBase * time.Duration(attempt)
+	if delay > coordinatedWorkerRestartMax {
+		return coordinatedWorkerRestartMax
+	}
+	return delay
+}
+
+func runCoordinatedWorkerSlot(
+	ctx context.Context,
+	handle *backgroundOrchestration,
+	restartDelay func(int) time.Duration,
+	run func(context.Context),
+) {
+	for attempt := 1; ; attempt++ {
+		if ctx.Err() != nil {
+			return
+		}
+		run(ctx)
+		if ctx.Err() != nil || (handle != nil && handle.isDraining()) {
+			return
+		}
+		delay := coordinatedWorkerRestartBase
+		if restartDelay != nil {
+			delay = restartDelay(attempt)
+		}
+		if delay < 0 {
+			delay = 0
+		}
+		log.Printf("agent orchestrator: Worker 槽位意外退出，%s 后自动补位", delay)
+		if handle != nil {
+			handle.signalPlanner()
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+	}
+}
 
 func workerRetryDelay(attempt int) time.Duration {
 	if attempt <= 0 {
@@ -1549,9 +1886,6 @@ func shouldRequeueWorkerFailure(
 	hypothesis database.ProjectTestResult,
 	runErr error,
 ) bool {
-	if isGlobalLLMError(runErr) {
-		return false
-	}
 	return hypothesis.Attempts < workerExecutionMaxAttempts &&
 		streamErrorRetryable(runErr)
 }
@@ -1579,6 +1913,7 @@ func (s *Service) runCoordinatedWorkerLoop(
 		}
 		conversationID := strings.TrimSpace(execctx.ConversationID(ctx))
 		ownerUserID := strings.TrimSpace(execctx.UserID(ctx))
+		leaseOwner := coordinatedAssetLeaseOwner(ctx, conversationID)
 		assetFocus, err := s.db.GetActiveProjectAssetWorkForConversation(
 			ctx,
 			projectID,
@@ -1591,55 +1926,49 @@ func (s *Service) runCoordinatedWorkerLoop(
 			}
 			return
 		}
+		if assetFocus != nil && assetFocus.LeaseOwner != leaseOwner {
+			assetFocus = nil
+		}
 		var hypothesis *database.ProjectTestResult
-		if assetFocus != nil {
-			if err := s.db.RenewProjectAssetWorkLease(
+		if projectArtifactWorkOnly(ctx) {
+			hypothesis, err = s.db.ClaimNextNonWebProjectHypothesisForConversation(
+				ctx,
+				projectID,
+				conversationID,
+			)
+		} else if assetFocus != nil {
+			hypothesis, err = s.db.ClaimNextProjectHypothesisForConversationAssetLease(
 				ctx,
 				projectID,
 				ownerUserID,
-				assetFocus.AssetID,
 				conversationID,
+				assetFocus.LeaseOwner,
+				assetFocus.AssetID,
 				coordinatedAssetLeaseTTL,
-			); err != nil {
-				reportError(err)
-				select {
-				case <-ctx.Done():
-					return
-				case <-handle.workerChannel():
-				case <-idle.C:
-				}
-				continue
-			}
-			hypothesis, err = s.db.ClaimNextProjectHypothesisForConversationAsset(
-				ctx,
-				projectID,
-				conversationID,
-				assetFocus.AssetID,
 			)
-		} else {
-			// 兼容没有资产工作项的旧会话；一旦项目进入资产队列，失去焦点
-			// 的 Worker 必须等待，不能回退到全项目 Hypothesis。
-			hasAssetWork, workErr := s.db.ProjectHasAssetWork(ctx, projectID, ownerUserID)
-			if workErr != nil {
-				reportError(workErr)
-				return
+			if errors.Is(err, database.ErrAssetLeaseLost) {
+				handle.signalPlanner()
+				err = nil
 			}
-			if hasAssetWork {
-				select {
-				case <-ctx.Done():
-					return
-				case <-handle.workerChannel():
-				case <-idle.C:
-				}
-				continue
-			}
-			hypothesis, err = s.db.ClaimNextProjectHypothesisForConversation(
+		}
+		if err == nil && hypothesis == nil {
+			hypothesis, err = s.db.ClaimNextNonWebProjectHypothesisForConversation(
 				ctx,
 				projectID,
 				conversationID,
 			)
 		}
 		if err != nil {
+			if errors.Is(err, database.ErrAssetLeaseLost) {
+				handle.signalPlanner()
+				select {
+				case <-ctx.Done():
+					return
+				case <-handle.workerChannel():
+				case <-idle.C:
+				}
+				continue
+			}
 			if ctx.Err() == nil {
 				reportError(err)
 			}
@@ -1656,17 +1985,18 @@ func (s *Service) runCoordinatedWorkerLoop(
 			}
 			continue
 		}
-		if assetFocus != nil {
-			if err := s.db.MarkProjectAssetWorkTesting(
-				ctx,
-				projectID,
-				ownerUserID,
-				assetFocus.AssetID,
-				conversationID,
-			); err != nil {
-				reportError(err)
-				continue
-			}
+		if err := s.ensureWorkProfileForIntent(
+			ctx,
+			ownerUserID,
+			projectID,
+			hypothesis,
+		); err != nil {
+			reportError(err)
+			return
+		}
+		if _, err := s.db.UpsertProjectTestResult(ctx, *hypothesis); err != nil {
+			reportError(fmt.Errorf("持久化 Worker Work Profile 失败: %w", err))
+			return
 		}
 		focus := normalizeWorkerFocus(hypothesis.Dimension)
 		agentName := name
@@ -1679,6 +2009,16 @@ func (s *Service) runCoordinatedWorkerLoop(
 		}, workerCancel)
 		control.bindAsset(projectID, hypothesis.AssetID)
 		workerCtx = withWorkerControl(workerCtx, control)
+		profile := s.resolveWorkProfileForHypothesis(*hypothesis)
+		workerCtx = workProfileContext(
+			workerCtx,
+			profile,
+		)
+		releaseResource, err := s.acquireResourceSlot(workerCtx, profile.ResourceClass)
+		if err != nil {
+			reportError(err)
+			return
+		}
 		if strings.TrimSpace(hypothesis.AssetID) != "" {
 			workerCtx = execctx.WithAssetID(workerCtx, hypothesis.AssetID)
 		}
@@ -1694,6 +2034,7 @@ func (s *Service) runCoordinatedWorkerLoop(
 				ownerUserID,
 				assetFocus.AssetID,
 				conversationID,
+				assetFocus.LeaseOwner,
 				workerCancel,
 			)
 		}
@@ -1762,6 +2103,7 @@ func (s *Service) runCoordinatedWorkerLoop(
 					"请先读取当前假设、已写回事实和证据，只继续未完成部分；不要重复已成功执行的长命令，优先增量写回。"
 			}
 		}
+		releaseResource()
 		heartbeatStop()
 		workerCancel(nil)
 		s.unregisterWorkerControl(conversationID, hypothesis.ID, control)
@@ -1780,7 +2122,12 @@ func (s *Service) runCoordinatedWorkerLoop(
 			}
 			state := current.ExecutionState
 			reason := current.StateReason
-			if control.isStopped() {
+			leaseCause := context.Cause(workerCtx)
+			if errors.Is(leaseCause, database.ErrAssetLeaseLost) {
+				if err := s.requeueCoordinatedHypothesis(ctx, *current, leaseCause); err == nil {
+					requeued = true
+				}
+			} else if control.isStopped() {
 				stopReason, stopMessage := control.stopDetails()
 				if strings.TrimSpace(stopReason) == "" {
 					stopReason = "user_stopped"
@@ -1797,9 +2144,22 @@ func (s *Service) runCoordinatedWorkerLoop(
 					stopMessage,
 					"",
 				)
-			} else if ctx.Err() != nil {
+			} else if control.isPaused() || ctx.Err() != nil {
 				// Pause/stop owns the state transition before cancelling the task context.
 			} else if runErr != nil {
+				if isGlobalLLMError(runErr) {
+					if err := s.requeueCoordinatedHypothesisAfterModelFailure(ctx, *current, runErr); err == nil {
+						requeued = true
+					} else {
+						s.markCoordinatedHypothesisBlocked(
+							ctx,
+							*current,
+							fmt.Errorf("模型不可用且重排失败: %w", err),
+						)
+					}
+					reportError(s.observeLLMError(runErr))
+					return
+				}
 				if shouldRequeueWorkerFailure(*current, runErr) {
 					if err := s.requeueCoordinatedHypothesis(ctx, *current, runErr); err == nil {
 						requeued = true
@@ -1807,10 +2167,6 @@ func (s *Service) runCoordinatedWorkerLoop(
 				}
 				if !requeued {
 					s.markCoordinatedHypothesisBlocked(ctx, *current, runErr)
-				}
-				if isGlobalLLMError(runErr) {
-					reportError(s.observeLLMError(runErr))
-					return
 				}
 			} else if !database.IsProjectTestResultTerminal(current.Status) {
 				s.markCoordinatedHypothesisState(
@@ -1855,6 +2211,7 @@ func (s *Service) startAssetLeaseHeartbeat(
 	ownerUserID string,
 	assetID string,
 	conversationID string,
+	leaseOwner string,
 	cancelWorker context.CancelCauseFunc,
 ) func() {
 	if s == nil || s.db == nil || strings.TrimSpace(assetID) == "" {
@@ -1876,22 +2233,40 @@ func (s *Service) startAssetLeaseHeartbeat(
 			case <-done:
 				return
 			case <-ticker.C:
-				renewCtx, renewCancel := context.WithTimeout(
-					context.WithoutCancel(parent),
-					5*time.Second,
-				)
-				err := s.db.RenewProjectAssetWorkLease(
-					renewCtx,
-					projectID,
-					ownerUserID,
-					assetID,
-					conversationID,
-					coordinatedAssetLeaseTTL,
-				)
-				renewCancel()
-				if err != nil {
+				var renewErr error
+				for attempt := 1; attempt <= 3; attempt++ {
+					renewCtx, renewCancel := context.WithTimeout(
+						context.WithoutCancel(parent),
+						5*time.Second,
+					)
+					renewErr = s.db.RenewProjectAssetWorkLease(
+						renewCtx,
+						projectID,
+						ownerUserID,
+						assetID,
+						conversationID,
+						leaseOwner,
+						coordinatedAssetLeaseTTL,
+					)
+					renewCancel()
+					if renewErr == nil || !database.IsDatabaseBusyError(renewErr) ||
+						attempt == 3 {
+						break
+					}
+					timer := time.NewTimer(workerRetryDelay(attempt))
+					select {
+					case <-parent.Done():
+						timer.Stop()
+						return
+					case <-done:
+						timer.Stop()
+						return
+					case <-timer.C:
+					}
+				}
+				if renewErr != nil {
 					if cancelWorker != nil {
-						cancelWorker(err)
+						cancelWorker(renewErr)
 					}
 					return
 				}
@@ -1910,17 +2285,42 @@ func (s *Service) requeueCoordinatedHypothesis(
 	hypothesis database.ProjectTestResult,
 	runErr error,
 ) error {
+	return s.requeueCoordinatedHypothesisInternal(ctx, hypothesis, runErr, false)
+}
+
+func (s *Service) requeueCoordinatedHypothesisAfterModelFailure(
+	ctx context.Context,
+	hypothesis database.ProjectTestResult,
+	runErr error,
+) error {
+	return s.requeueCoordinatedHypothesisInternal(ctx, hypothesis, runErr, true)
+}
+
+func (s *Service) requeueCoordinatedHypothesisInternal(
+	ctx context.Context,
+	hypothesis database.ProjectTestResult,
+	runErr error,
+	infrastructureFailure bool,
+) error {
 	if s == nil || s.db == nil || strings.TrimSpace(hypothesis.ID) == "" {
 		return fmt.Errorf("Worker 假设不存在")
 	}
+	reasonPrefix := database.ProjectHypothesisTransientRetryPrefix
+	if errors.Is(runErr, database.ErrAssetLeaseLost) {
+		reasonPrefix = "asset_lease_lost"
+	}
 	reason := fmt.Sprintf(
 		"%s attempt=%d/%d: %s",
-		database.ProjectHypothesisTransientRetryPrefix,
+		reasonPrefix,
 		hypothesis.Attempts,
 		workerExecutionMaxAttempts,
 		truncateProjectText(runErr.Error(), 1000),
 	)
-	if err := s.db.ResetProjectHypothesisIfRunning(ctx, hypothesis.ID, reason); err != nil {
+	reset := s.db.ResetProjectHypothesisIfRunning
+	if infrastructureFailure {
+		reset = s.db.ResetProjectHypothesisAfterInfrastructureFailure
+	}
+	if err := reset(ctx, hypothesis.ID, reason); err != nil {
 		return err
 	}
 	s.syncIntentNodeFromHypothesis(
@@ -1963,6 +2363,77 @@ func (s *Service) markCoordinatedHypothesisBlocked(
 	)
 }
 
+func classifyFailureCategory(text string) string {
+	value := strings.ToLower(strings.TrimSpace(text))
+	switch {
+	case containsAnyText(value,
+		"coverage case",
+		"coverage_spec",
+		"endpoint/parameter",
+		"invalid_arguments",
+		"platform_validation",
+		"平台校验",
+	):
+		return database.FailureCategoryPlatformValidation
+	case containsAnyText(value,
+		"credential_missing",
+		"missing credential",
+		"缺少凭据",
+		"需要凭据",
+		"无法登录",
+	):
+		return database.FailureCategoryCredentialRequired
+	case containsAnyText(value,
+		"waf",
+		"wzws",
+		"cloudflare",
+		"challenge",
+		"网站防火墙",
+		"安全狗",
+		"雷池",
+		"[access_block:waf]",
+		"status 403",
+		"status code 403",
+		"403 forbidden",
+		"493",
+	):
+		return database.FailureCategoryTargetWAF
+	case containsAnyText(value,
+		"target_unreachable",
+		"unreachable",
+		"connection refused",
+		"no route to host",
+		"no such host",
+		"dns",
+		"timed out",
+		"timeout",
+		"目标不可达",
+		"连接被拒绝",
+		"关站",
+	):
+		return database.FailureCategoryTargetUnreachable
+	case containsAnyText(value,
+		"dependency",
+		"依赖缺失",
+		"需要安装",
+	):
+		return database.FailureCategoryDependencyMissing
+	case containsAnyText(value,
+		"worker",
+		"status code: 429",
+		"status code: 500",
+		"status code: 502",
+		"status code: 503",
+		"upstream",
+		"模型",
+		"调度执行失败",
+	):
+		return database.FailureCategoryWorkerFailure
+	default:
+		return ""
+	}
+}
+
 func (s *Service) markCoordinatedHypothesisState(
 	ctx context.Context,
 	hypothesis database.ProjectTestResult,
@@ -1982,6 +2453,18 @@ func (s *Service) markCoordinatedHypothesisState(
 	current.ExecutionState = executionState
 	current.OutcomeState = outcomeState
 	current.StateReason = stateReason
+	switch executionState {
+	case database.ProjectExecutionOpen,
+		database.ProjectExecutionRunning,
+		database.ProjectExecutionDone:
+		current.FailureCategory = ""
+	default:
+		if current.FailureCategory == "" {
+			current.FailureCategory = classifyFailureCategory(
+				stateReason + "\n" + result + "\n" + evidence,
+			)
+		}
+	}
 	if result != "" {
 		current.Result = result
 	}
@@ -2016,28 +2499,12 @@ func (s *Service) syncIntentNodeFromHypothesis(
 	if err != nil || node == nil || node.Kind != "intent" {
 		return
 	}
-	if strings.TrimSpace(node.AssetID) != "" {
-		blocked, blockedErr := s.db.ProjectAssetWorkBlocked(ctx, projectID, node.AssetID)
-		if blockedErr == nil && blocked {
-			return
-		}
+	if _, err := s.db.ReconcileProjectIntentStatus(ctx, projectID, intentID); err != nil {
+		log.Printf("agent: 同步意图状态失败 project=%s intent=%s: %v", projectID, intentID, err)
+		return
 	}
-	switch executionState {
-	case database.ProjectExecutionOpen:
-		node.Status = "open"
-	case database.ProjectExecutionRunning:
-		node.Status = "running"
-	case database.ProjectExecutionDone:
-		node.Status = "done"
-	case database.ProjectExecutionPaused:
-		node.Status = "paused"
-	case database.ProjectExecutionStopped:
-		node.Status = "stopped"
-	case database.ProjectExecutionExhausted:
-		node.Status = "exhausted"
-	case database.ProjectExecutionBlocked:
-		node.Status = "blocked"
-	default:
+	node, err = s.db.GetProjectGraphNode(ctx, intentID, projectID)
+	if err != nil || node == nil {
 		return
 	}
 	if reason := strings.TrimSpace(stateReason); reason != "" &&
@@ -2144,6 +2611,7 @@ func (s *Service) coordinatedAssetFocus(
 	if projectID == "" || ownerUserID == "" || conversationID == "" {
 		return nil, nil
 	}
+	leaseOwner := coordinatedAssetLeaseOwner(ctx, conversationID)
 	active, err := s.db.GetActiveProjectAssetWorkForConversation(
 		ctx,
 		projectID,
@@ -2153,6 +2621,27 @@ func (s *Service) coordinatedAssetFocus(
 	if err != nil {
 		return nil, err
 	}
+	if active != nil && active.LeaseOwner != leaseOwner {
+		if active.LeaseConversationID != conversationID {
+			active = nil
+		} else if adoptErr := s.db.AdoptProjectAssetWorkLease(
+			ctx,
+			projectID,
+			ownerUserID,
+			active.AssetID,
+			conversationID,
+			active.LeaseOwner,
+			leaseOwner,
+			coordinatedAssetLeaseTTL,
+		); adoptErr != nil {
+			if !errors.Is(adoptErr, database.ErrAssetLeaseLost) {
+				return nil, adoptErr
+			}
+			active = nil
+		} else {
+			active.LeaseOwner = leaseOwner
+		}
+	}
 	if active != nil {
 		if err := s.db.RenewProjectAssetWorkLease(
 			ctx,
@@ -2160,14 +2649,21 @@ func (s *Service) coordinatedAssetFocus(
 			ownerUserID,
 			active.AssetID,
 			conversationID,
+			active.LeaseOwner,
 			coordinatedAssetLeaseTTL,
 		); err == nil {
+			if _, resumeErr := s.db.ResumePriorityPausedProjectHypothesesForAsset(
+				ctx,
+				projectID,
+				conversationID,
+				active.AssetID,
+			); resumeErr != nil {
+				return nil, resumeErr
+			}
 			return active, nil
+		} else if !errors.Is(err, database.ErrAssetLeaseLost) {
+			return nil, err
 		}
-	}
-	leaseOwner := conversationID
-	if runID := strings.TrimSpace(execctx.RunID(ctx)); runID != "" {
-		leaseOwner += ":" + runID
 	}
 	excludedIDs := make([]string, 0, len(excludedAssets))
 	for assetID := range excludedAssets {
@@ -2198,6 +2694,14 @@ func (s *Service) coordinatedAssetFocus(
 		)
 	}
 	if err == nil && claimed != nil {
+		if _, resumeErr := s.db.ResumePriorityPausedProjectHypothesesForAsset(
+			ctx,
+			projectID,
+			conversationID,
+			claimed.AssetID,
+		); resumeErr != nil {
+			return nil, resumeErr
+		}
 		s.auditAssetWork(
 			ctx,
 			"asset_work.claim",
@@ -2236,6 +2740,67 @@ func (s *Service) auditAssetWork(
 		Result:       "success",
 		Detail:       detail,
 	})
+}
+
+func (s *Service) releaseAssetAfterRound(
+	ctx context.Context,
+	projectID string,
+	userID string,
+	assetID string,
+	conversationID string,
+	leaseOwner string,
+	cause string,
+	fallbackReason string,
+) (string, error) {
+	releaseState := database.AssetWorkBlocked
+	releaseReason := strings.TrimSpace(fallbackReason)
+	auditAction := "asset_work.blocked"
+	candidate, autoResume, err := s.db.ProjectAssetAutoResumeCandidate(
+		ctx,
+		projectID,
+		assetID,
+	)
+	if err != nil {
+		return "", fmt.Errorf("检查资产自动唤醒条件失败: %w", err)
+	}
+	if autoResume {
+		releaseState = database.AssetWorkNeedsFollowup
+		releaseReason = strings.TrimSpace(
+			releaseReason + "；存在明确后续攻击路径：" +
+				truncateProjectText(candidate.Dimension, 180),
+		)
+		auditAction = "asset_work.needs_followup"
+	}
+	if strings.TrimSpace(cause) == "budget_exhausted" {
+		auditAction = "asset_work.budget_exhausted"
+	}
+	if err := s.db.ReleaseProjectAssetWork(
+		ctx,
+		projectID,
+		userID,
+		assetID,
+		conversationID,
+		leaseOwner,
+		releaseState,
+		releaseReason,
+	); err != nil {
+		return "", err
+	}
+	s.auditAssetWork(
+		ctx,
+		auditAction,
+		assetID,
+		fmt.Sprintf(
+			"state=%s cause=%s candidate=%s source=%s/%s reason=%s",
+			releaseState,
+			strings.TrimSpace(cause),
+			candidate.HypothesisID,
+			candidate.SourceKind,
+			candidate.SourceNodeID,
+			releaseReason,
+		),
+	)
+	return releaseReason, nil
 }
 
 func coordinatedAssetFocusTask(focus database.ProjectAssetWork) string {
@@ -2282,6 +2847,63 @@ func (s *Service) runCoordinatedPlannerWithRetry(ctx context.Context, task strin
 		}
 	}
 	return "", lastErr
+}
+
+func assetTriageBatchKey(assets []database.Asset) string {
+	ids := make([]string, 0, len(assets))
+	for _, asset := range assets {
+		ids = append(ids, asset.ID)
+	}
+	sort.Strings(ids)
+	return strings.Join(ids, ",")
+}
+
+func (s *Service) runAssetHTTPTriageBatch(
+	ctx context.Context,
+	projectID string,
+	assets []database.Asset,
+) error {
+	if len(assets) == 0 {
+		return nil
+	}
+	if !s.reserveAssetHTTPTriage(projectID) {
+		return nil
+	}
+	defer s.releaseAssetHTTPTriage(projectID)
+	var builder strings.Builder
+	builder.WriteString("你是 Sophon 的 HTTP Triage Worker。当前批次只做一次 HTTP 快速探测，不进行漏洞利用、目录爆破或深度扫描。\n")
+	builder.WriteString("要求：\n")
+	builder.WriteString("- 使用批量 httpx JSON 输出，一次执行覆盖本批资产，禁止逐资产启动独立 Worker。\n")
+	builder.WriteString("- 默认只使用 GET 或 HEAD，不发送 Cookie、Token、密码或写请求。\n")
+	builder.WriteString("- 跨域重定向只记录，不跟随到授权范围外。\n")
+	builder.WriteString("- 写回 project_record_http_profiles，并为每条结果提供真实完成工具执行的 evidence_refs。\n")
+	builder.WriteString("- 失败结果也写回 probe error；不要继续深测。\n\n")
+	builder.WriteString("待探测资产：\n")
+	for _, asset := range assets {
+		builder.WriteString(fmt.Sprintf(
+			"- asset_id=%s kind=%s value=%s\n",
+			asset.ID,
+			asset.Kind,
+			asset.Value,
+		))
+	}
+	runner := s.subagents
+	if runner == nil {
+		runner = newSubAgentRunner(s)
+	}
+	_, err := runner.runWithOptions(
+		execctx.WithProjectID(ctx, projectID),
+		builder.String(),
+		subagentModeExecute,
+		"",
+		"worker",
+		"HTTP Triage",
+		"",
+		"",
+		"",
+		nil,
+	)
+	return err
 }
 
 func upstreamStreamFailure(err error) bool {

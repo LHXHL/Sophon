@@ -1937,6 +1937,23 @@ func (h *ChatHandler) runWithOptions(
 					"stoppedReason": "llm_balance_insufficient",
 				},
 			})
+		} else if agentpkg.IsLLMStreamError(err) {
+			notice := "模型流式响应被上游中断，平台已自动尝试非流式重试但仍失败。任务进度已保留，可点击“继续执行”。"
+			_ = h.db.UpdateMessageContent(
+				context.Background(),
+				assistantMessageID,
+				notice,
+				"",
+			)
+			errorMessage = notice
+			taskItem.Publish(task.Event{
+				Type:    "response",
+				Message: notice,
+				Data: map[string]interface{}{
+					"finalized":     false,
+					"stoppedReason": "llm_stream_interrupted",
+				},
+			})
 		} else if agentpkg.IsLLMGatewayError(err) ||
 			strings.Contains(strings.ToLower(errorMessage), "llm_gateway") ||
 			strings.Contains(errorMessage, "模型网关") ||

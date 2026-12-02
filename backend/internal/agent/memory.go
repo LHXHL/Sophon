@@ -95,6 +95,23 @@ func (s *Service) consolidateFact(
 	projectID string,
 	source database.ProjectFact,
 ) (memoryDecision, error) {
+	return s.consolidateFactWithKeyPolicy(ctx, projectID, source, true)
+}
+
+func (s *Service) consolidateFactExactKey(
+	ctx context.Context,
+	projectID string,
+	source database.ProjectFact,
+) (memoryDecision, error) {
+	return s.consolidateFactWithKeyPolicy(ctx, projectID, source, false)
+}
+
+func (s *Service) consolidateFactWithKeyPolicy(
+	ctx context.Context,
+	projectID string,
+	source database.ProjectFact,
+	allowKeyRewrite bool,
+) (memoryDecision, error) {
 	if s.db == nil {
 		return memoryDecision{}, fmt.Errorf("数据库不可用")
 	}
@@ -122,21 +139,23 @@ func (s *Service) consolidateFact(
 		source.SubjectKey,
 		source.Predicate,
 	)
-	if fingerprintExisting, fingerprintErr := s.db.GetProjectFactByFingerprint(
-		ctx,
-		projectID,
-		source.AssetID,
-		fingerprint,
-	); fingerprintErr == nil && fingerprintExisting != nil {
-		source.ID = fingerprintExisting.ID
-		source.Key = fingerprintExisting.Key
-		fingerprint = factFingerprint(
+	if allowKeyRewrite {
+		if fingerprintExisting, fingerprintErr := s.db.GetProjectFactByFingerprint(
+			ctx,
 			projectID,
 			source.AssetID,
-			source.Key,
-			source.SubjectKey,
-			source.Predicate,
-		)
+			fingerprint,
+		); fingerprintErr == nil && fingerprintExisting != nil {
+			source.ID = fingerprintExisting.ID
+			source.Key = fingerprintExisting.Key
+			fingerprint = factFingerprint(
+				projectID,
+				source.AssetID,
+				source.Key,
+				source.SubjectKey,
+				source.Predicate,
+			)
+		}
 	}
 
 	existing, err := s.db.GetProjectFactByKey(ctx, projectID, source.AssetID, source.Key)
@@ -184,65 +203,67 @@ func (s *Service) consolidateFact(
 		return memoryDecision{Action: "UPDATE", Fact: saved, Similarity: 1, Reason: "exact-key-changed"}, nil
 	}
 
-	// 无同 key 记忆：尝试语义合并到已有事实。
-	if candidates, searchErr := s.searchProjectMemories(ctx, projectID, source.AssetID, source.Summary, 5); searchErr == nil {
-		for index := range candidates {
-			candidate := candidates[index]
-			sameStructuredIdentity := structuredFactIdentityEqual(source, candidate)
-			sameFactType := strings.EqualFold(
-				strings.TrimSpace(candidate.FactType),
-				strings.TrimSpace(source.FactType),
-			)
-			sameFactFamily := projectFactFamily(source) != "" &&
-				strings.EqualFold(projectFactFamily(source), projectFactFamily(candidate))
-			if !sameStructuredIdentity && !sameFactType {
-				continue
+	if allowKeyRewrite {
+		// 无同 key 记忆：尝试语义合并到已有事实。
+		if candidates, searchErr := s.searchProjectMemories(ctx, projectID, source.AssetID, source.Summary, 5); searchErr == nil {
+			for index := range candidates {
+				candidate := candidates[index]
+				sameStructuredIdentity := structuredFactIdentityEqual(source, candidate)
+				sameFactType := strings.EqualFold(
+					strings.TrimSpace(candidate.FactType),
+					strings.TrimSpace(source.FactType),
+				)
+				sameFactFamily := projectFactFamily(source) != "" &&
+					strings.EqualFold(projectFactFamily(source), projectFactFamily(candidate))
+				if !sameStructuredIdentity && !sameFactType {
+					continue
+				}
+				if sameStructuredIdentity && !sameFactType && !sameFactFamily {
+					continue
+				}
+				if structuredFactsConflict(source, candidate) {
+					continue
+				}
+				similarity := memorySimilarity(source.Summary, candidate.Summary)
+				threshold := memorySemanticMergeThreshold
+				if sameStructuredIdentity {
+					threshold = 0.75
+				}
+				if similarity < threshold {
+					continue
+				}
+				// 语义合并同样要求新证据或更高置信度，避免覆盖可信记忆。
+				if source.Evidence == "" && source.Confidence < candidate.Confidence {
+					continue
+				}
+				source.ID = candidate.ID
+				source.Key = candidate.Key
+				_ = s.db.RecordProjectFactVersion(ctx, candidate, "semantic-merge")
+				if candidate.Tainted && !source.Tainted {
+					source.Tainted = true
+					source.TaintReason = candidate.TaintReason
+				}
+				if source.Confidence < candidate.Confidence {
+					source.Confidence = candidate.Confidence
+				}
+				if source.Importance < candidate.Importance {
+					source.Importance = candidate.Importance
+				}
+				saved, upsertErr := s.db.UpsertProjectFact(ctx, source)
+				if upsertErr != nil {
+					return memoryDecision{}, upsertErr
+				}
+				_ = s.db.SetProjectFactFingerprint(ctx, saved.ID, fingerprint)
+				s.recordMemoryWrite(ctx, projectID, saved.ID, "UPDATE", "semantic-merge",
+					candidate.Key, saved.Key, "", candidate.Summary, saved.Summary, source, similarity)
+				s.recordFactTaint(ctx, projectID, saved)
+				return memoryDecision{
+					Action:     "UPDATE",
+					Fact:       saved,
+					Similarity: similarity,
+					Reason:     "semantic-merge",
+				}, nil
 			}
-			if sameStructuredIdentity && !sameFactType && !sameFactFamily {
-				continue
-			}
-			if structuredFactsConflict(source, candidate) {
-				continue
-			}
-			similarity := memorySimilarity(source.Summary, candidate.Summary)
-			threshold := memorySemanticMergeThreshold
-			if sameStructuredIdentity {
-				threshold = 0.75
-			}
-			if similarity < threshold {
-				continue
-			}
-			// 语义合并同样要求新证据或更高置信度，避免覆盖可信记忆。
-			if source.Evidence == "" && source.Confidence < candidate.Confidence {
-				continue
-			}
-			source.ID = candidate.ID
-			source.Key = candidate.Key
-			_ = s.db.RecordProjectFactVersion(ctx, candidate, "semantic-merge")
-			if candidate.Tainted && !source.Tainted {
-				source.Tainted = true
-				source.TaintReason = candidate.TaintReason
-			}
-			if source.Confidence < candidate.Confidence {
-				source.Confidence = candidate.Confidence
-			}
-			if source.Importance < candidate.Importance {
-				source.Importance = candidate.Importance
-			}
-			saved, upsertErr := s.db.UpsertProjectFact(ctx, source)
-			if upsertErr != nil {
-				return memoryDecision{}, upsertErr
-			}
-			_ = s.db.SetProjectFactFingerprint(ctx, saved.ID, fingerprint)
-			s.recordMemoryWrite(ctx, projectID, saved.ID, "UPDATE", "semantic-merge",
-				candidate.Key, saved.Key, "", candidate.Summary, saved.Summary, source, similarity)
-			s.recordFactTaint(ctx, projectID, saved)
-			return memoryDecision{
-				Action:     "UPDATE",
-				Fact:       saved,
-				Similarity: similarity,
-				Reason:     "semantic-merge",
-			}, nil
 		}
 	}
 

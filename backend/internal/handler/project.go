@@ -516,6 +516,11 @@ func (h *ProjectHandler) BatchDeleteProjects(c *gin.Context) {
 	}
 	deleted := 0
 	for _, id := range ids {
+		screenshotPaths, err := listProjectScreenshotPaths(c.Request.Context(), h.db, id, user.ID)
+		if err != nil {
+			internalError(c, "batch_project_screenshot_list_failed", "读取项目截图清单失败，已取消批量删除")
+			return
+		}
 		conversations, _ := h.db.ListProjectConversations(c.Request.Context(), id, user.ID)
 		for _, conversation := range conversations {
 			_, _ = cancelConversationWork(h.manager, h.jobs, conversation.ID, user.ID)
@@ -531,6 +536,8 @@ func (h *ProjectHandler) BatchDeleteProjects(c *gin.Context) {
 			_, _ = cancelConversationWork(h.manager, h.jobs, conversation.ID, user.ID)
 		}
 		cleanupConversationStorage(h.storage, conversations)
+		removal := removeAssetScreenshotPaths(h.storage, screenshotPaths, "project:"+id)
+		auditProjectScreenshotCleanup(c.Request.Context(), h.db, user, id, removal)
 		deleted++
 	}
 	c.JSON(http.StatusOK, gin.H{"deleted": deleted})

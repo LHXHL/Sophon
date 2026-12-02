@@ -95,7 +95,8 @@ func TestMainAgentPromptKeepsOneIdentityAndTwoModeBoundaries(t *testing.T) {
 	}
 	for _, expected := range []string{
 		"当前运行方式：主 Agent Fast",
-		"禁止调用 Planner、Worker",
+		"不提供 Planner、Worker",
+		"本地 exec/Python",
 		"不得因为任务复杂而自行切换协调模式",
 	} {
 		if !strings.Contains(mainAgentFastModeInstruction, expected) {
@@ -105,7 +106,8 @@ func TestMainAgentPromptKeepsOneIdentityAndTwoModeBoundaries(t *testing.T) {
 	for _, expected := range []string{
 		"当前运行方式：主 Agent 协调",
 		"人类操作员与 Planner/Worker 之间的接口",
-		"不得直接运行 exec、Python、扫描器、反编译、MCP 或智子执行工具",
+		"禁止使用本地执行能力",
+		"其他接口均可直接使用",
 		"不得自行降级为直接执行",
 	} {
 		if !strings.Contains(mainAgentCoordinatedModeInstruction, expected) {

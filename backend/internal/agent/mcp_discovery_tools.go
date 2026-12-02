@@ -10,6 +10,7 @@ import (
 	"github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/schema"
 
+	"sophon/internal/execctx"
 	"sophon/internal/policy"
 )
 
@@ -51,6 +52,7 @@ func newMCPDiscoveryTools(service *Service) []tool.BaseTool {
 }
 
 func (s *Service) runMCPSearchTools(ctx context.Context, raw string) (string, error) {
+	ctx = s.contextWithResolvedWorkProfile(ctx)
 	var request struct {
 		Query string  `json:"query"`
 		Limit flexInt `json:"limit"`
@@ -66,6 +68,13 @@ func (s *Service) runMCPSearchTools(ctx context.Context, raw string) (string, er
 		limit = 50
 	}
 	matches := s.registry.search(request.Query, 50)
+	profileMatches := make([]*registryEntry, 0, len(matches))
+	for _, entry := range matches {
+		if entry != nil && s.profileAllowsTool(ctx, entry.toolName) {
+			profileMatches = append(profileMatches, entry)
+		}
+	}
+	matches = profileMatches
 	if blocked, _ := s.localExecutionBlockedByZhizi(ctx); blocked {
 		filtered := make([]*registryEntry, 0, len(matches))
 		for _, entry := range matches {
@@ -124,6 +133,7 @@ func (s *Service) runMCPSearchTools(ctx context.Context, raw string) (string, er
 }
 
 func (s *Service) runMCPUsetool(ctx context.Context, raw string) (string, error) {
+	ctx = s.contextWithResolvedWorkProfile(ctx)
 	var request struct {
 		ToolName      string          `json:"tool_name"`
 		ArgumentsJSON json.RawMessage `json:"arguments_json"`
@@ -150,6 +160,18 @@ func (s *Service) runMCPUsetool(ctx context.Context, raw string) (string, error)
 			)
 		}
 		return "", fmt.Errorf("未注册的工具 %s，请先用 %s 检索", qualified, mcpSearchToolName)
+	}
+	if !s.profileAllowsTool(ctx, entry.toolName) {
+		profileID := ""
+		if info, ok := execctx.WorkProfile(ctx); ok {
+			profileID = info.ID
+		}
+		s.auditWorkProfileToolDenied(ctx, entry.toolName, profileID)
+		return "", fmt.Errorf(
+			"当前 Work Profile %s 不允许调用工具 %s",
+			profileID,
+			entry.qualified,
+		)
 	}
 	if enabled, capability := s.mcpEntryStatus(ctx, entry); !enabled {
 		return "", fmt.Errorf(

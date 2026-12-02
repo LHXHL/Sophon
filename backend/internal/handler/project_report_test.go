@@ -208,7 +208,25 @@ func TestRenderReportMarkdownHTMLEscapesRawHTML(t *testing.T) {
 	if strings.Contains(html, "<script>") || !strings.Contains(html, "&lt;script&gt;") {
 		t.Fatalf("原始 HTML 未被转义: %s", html)
 	}
-	documentMarkdown := markdown + "\n\n## 4. 漏洞详情\n\n详情"
+	documentMarkdown := markdown + `
+
+### 3.2 漏洞清单
+
+| 漏洞地址 | 漏洞类型 | 危害等级 |
+|---|---|---|
+| https://example.com/a | SQL注入 | 高危 |
+
+## 4. 漏洞详情
+
+### 4.1 文件上传
+
+| 字段 | 内容 |
+|---|---|
+| 漏洞编号 | vuln-1 |
+| 风险等级 | 高危 |
+| 验证状态 | verified |
+
+详情`
 	document := reportHTMLDocument(
 		&database.Project{ID: "project-test", Name: "测试项目", Scope: "10.0.0.0/24"},
 		documentMarkdown,
@@ -217,13 +235,18 @@ func TestRenderReportMarkdownHTMLEscapesRawHTML(t *testing.T) {
 	)
 	for _, want := range []string{
 		"data:image/png;base64,",
-		"SOPHON",
 		"Sophon 智能安全助手",
 		"授权与免责声明",
 		"合法授权",
 		"cover-top",
+		"cover-brand",
+		"brand-logo",
+		"brand-caption",
 		"cover-title",
 		"cover-facts",
+		`h3[id="1-2-优先处置"]`,
+		`h3[id^="4-"]`,
+		"margin-top: 96px",
 		"text-align: center",
 		"报告编号",
 		`h2[id="目录"]`,
@@ -234,6 +257,17 @@ func TestRenderReportMarkdownHTMLEscapesRawHTML(t *testing.T) {
 		"severity-chart",
 		"漏洞严重程度分布",
 		"severity-chart-row tone-high",
+		"severity-row severity-high",
+		`class="report-severity"`,
+		`class="vulnerability-meta-table"`,
+		`class="vulnerability-meta-label"`,
+		`class="vulnerability-list-table"`,
+		`class="vulnerability-list-address"`,
+		`class="vulnerability-list-type"`,
+		`class="vulnerability-list-severity"`,
+		"padding: 12px 10px",
+		"line-height: 1.75",
+		"white-space: nowrap",
 	} {
 		if !strings.Contains(document, want) {
 			t.Fatalf("PDF HTML 缺少 %q", want)
@@ -252,6 +286,7 @@ func TestRenderReportMarkdownHTMLEscapesRawHTML(t *testing.T) {
 		"AUTHORIZED SECURITY ASSESSMENT",
 		"cover-scope",
 		"授权范围</small>",
+		"cover-footer",
 	} {
 		if strings.Contains(document, unwanted) {
 			t.Fatalf("PDF 封面不应包含 %q", unwanted)
@@ -287,6 +322,32 @@ func TestRenderReportMarkdownFormatsOrderedClauseStyles(t *testing.T) {
 				t.Fatalf("引导文字未保留: %s", html)
 			}
 		})
+	}
+}
+
+func TestRenderReportMarkdownColorsSeverityListRows(t *testing.T) {
+	html := renderReportMarkdownHTML(`### 3.2 漏洞清单
+
+| 漏洞地址 | 漏洞类型 | 危害等级 |
+|---|---|---|
+| https://critical.example | 命令执行 | 严重 |
+| https://high.example | SQL注入 | 高危 |
+| https://medium.example | 信息泄露 | 中危 |
+| https://low.example | 配置缺陷 | 低危 |`)
+	for _, want := range []string{
+		`class="vulnerability-list-table"`,
+		`class="vulnerability-list-address"`,
+		`class="vulnerability-list-type"`,
+		`class="vulnerability-list-severity"`,
+		"severity-row severity-critical",
+		"severity-row severity-high",
+		"severity-row severity-medium",
+		"severity-row severity-low",
+		`class="report-severity"`,
+	} {
+		if !strings.Contains(html, want) {
+			t.Fatalf("危害等级表格缺少 %q:\n%s", want, html)
+		}
 	}
 }
 
@@ -358,6 +419,7 @@ func TestBuildProjectReportPackage(t *testing.T) {
 	for _, name := range []string{
 		"报告包测试-风险评估报告.md",
 		"报告包测试-风险评估报告.pdf",
+		"报告包测试-风险评估报告.docx",
 		"assets.csv",
 		"vulnerabilities.csv",
 		"manifest.json",
@@ -365,6 +427,22 @@ func TestBuildProjectReportPackage(t *testing.T) {
 		if !found[name] {
 			t.Fatalf("报告包缺少 %s", name)
 		}
+	}
+	var manifest projectReportManifest
+	if err := json.Unmarshal([]byte(readNamedZipPart(t, reader, "manifest.json")), &manifest); err != nil {
+		t.Fatalf("解析报告包清单失败: %v", err)
+	}
+	if manifest.WordFile != "报告包测试-风险评估报告.docx" {
+		t.Fatalf("报告包清单缺少 Word 文件: %+v", manifest)
+	}
+	wordBytes := []byte(readNamedZipPart(t, reader, manifest.WordFile))
+	wordReader, err := zip.NewReader(bytes.NewReader(wordBytes), int64(len(wordBytes)))
+	if err != nil {
+		t.Fatalf("解析报告包 Word 文件失败: %v", err)
+	}
+	wordDocument := readNamedZipPart(t, wordReader, "word/document.xml")
+	if !strings.Contains(wordDocument, "1. 决策摘要") {
+		t.Fatal("报告包 Word 未使用 PDF 同源报告结构")
 	}
 }
 
@@ -457,4 +535,45 @@ func TestProjectReportPreviewAndMarkdownCSVExports(t *testing.T) {
 		!strings.Contains(vulnerabilities.Body.String(), "漏洞地址") {
 		t.Fatalf("漏洞 CSV 导出失败: %d %s", vulnerabilities.Code, vulnerabilities.Body.String())
 	}
+	docx := runProjectReportExport(t, handler, "docx")
+	if docx.Code != http.StatusOK ||
+		!strings.Contains(docx.Header().Get("Content-Type"), "wordprocessingml") ||
+		!bytes.HasPrefix(docx.Body.Bytes(), []byte("PK")) {
+		t.Fatalf("Word 导出失败: %d %s", docx.Code, docx.Body.String())
+	}
+	docxReader, err := zip.NewReader(bytes.NewReader(docx.Body.Bytes()), int64(docx.Body.Len()))
+	if err != nil {
+		t.Fatalf("解析 Word 导出失败: %v", err)
+	}
+	docxDocument := readNamedZipPart(t, docxReader, "word/document.xml")
+	if !strings.Contains(docxDocument, "1. 决策摘要") ||
+		!strings.Contains(docxDocument, "漏洞严重程度分布") ||
+		strings.Contains(docxDocument, "1 引言") {
+		t.Fatalf("Word 导出未使用 PDF 同源报告结构")
+	}
+}
+
+func runProjectReportExport(
+	t *testing.T,
+	handler *ProjectHandler,
+	format string,
+) *httptest.ResponseRecorder {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+	recorder := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(recorder)
+	body, err := json.Marshal(projectReportExportRequest{Format: format})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx.Request = httptest.NewRequest(
+		http.MethodPost,
+		"/api/projects/project-export/report/export",
+		bytes.NewReader(body),
+	)
+	ctx.Request.Header.Set("Content-Type", "application/json")
+	ctx.Params = gin.Params{{Key: "id", Value: "project-export"}}
+	ctx.Set("sophon.user", &database.User{ID: "user-1", Username: "user-1"})
+	handler.ExportReport(ctx)
+	return recorder
 }

@@ -51,6 +51,37 @@ func TestProjectUpdateIntentTool(t *testing.T) {
 	}
 }
 
+func TestHighPriorityIntentSwitchesAssetFocus(t *testing.T) {
+	service, ctx := openProjectToolService(t, true)
+	now := time.Now().UTC()
+	if err := service.db.CreateAsset(ctx, database.Asset{
+		ID: "asset-preferred-intent", ProjectID: "project-tools", OwnerUserID: "user-1",
+		Name: "优先目标", Kind: "domain", Value: "preferred-intent.example.com",
+		Status: "active", Source: database.AssetSourceManual, Criticality: "low",
+		CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("创建资产失败: %v", err)
+	}
+	ctx = execctx.WithProjectID(ctx, "project-tools")
+	handle := newBackgroundOrchestration(func() {})
+	service.orchestrations = map[string]*backgroundOrchestration{"conv-tools": handle}
+	if _, err := invokeProjectTool(t, service, ctx, "project_add_intent", map[string]interface{}{
+		"title": "立即验证指定目标", "asset_id": "asset-preferred-intent", "priority": 90,
+	}); err != nil {
+		t.Fatalf("写入高优先级意图失败: %v", err)
+	}
+	work, err := service.db.GetProjectAssetWork(
+		ctx,
+		"project-tools",
+		"user-1",
+		"asset-preferred-intent",
+	)
+	if err != nil || work == nil || work.WorkState != database.AssetWorkActive ||
+		work.LeaseConversationID != "conv-tools" {
+		t.Fatalf("高优先级意图应立即切换资产焦点: %+v err=%v", work, err)
+	}
+}
+
 func TestProjectUpdateGoalTool(t *testing.T) {
 	service, ctx := openProjectToolService(t, true)
 	if _, err := invokeProjectTool(t, service, ctx, "project_sync_graph", map[string]interface{}{}); err != nil {
@@ -248,6 +279,136 @@ func TestProjectUpdateFindingTool(t *testing.T) {
 		if node.Kind == "finding" && node.SourceRefID == item.ID && node.Status != "dismissed" {
 			t.Fatalf("已修复漏洞的 finding 节点应变为 dismissed: %+v", node)
 		}
+	}
+}
+
+func TestProjectUpdateConfirmedFindingEnqueuesPlannerTrigger(t *testing.T) {
+	service, ctx := openProjectToolService(t, true)
+	if _, err := invokeProjectTool(t, service, ctx, "project_report_finding", standardFindingArgs(map[string]interface{}{
+		"title": "SQL 注入", "severity": "high",
+		"target": "https://a.com/login?id=1",
+		"poc":    "id=1 AND 1=1", "impact": "数据库数据泄露",
+		"evidence":      "HTTP 200，注入回显",
+		"evidence_refs": []string{completedToolRef(t, service, ctx, "sqlmap")},
+	})); err != nil {
+		t.Fatalf("上报漏洞失败: %v", err)
+	}
+	findings, _, err := service.db.ListVulnerabilitiesFiltered(ctx, database.VulnerabilityFilter{
+		OwnerUserID: "user-1",
+		ProjectID:   "project-tools",
+		Limit:       10,
+	})
+	if err != nil || len(findings) != 1 {
+		t.Fatalf("读取漏洞失败: %+v, err=%v", findings, err)
+	}
+	before, err := service.db.CountPendingAgentTriggers(ctx, "conv-tools")
+	if err != nil {
+		t.Fatalf("读取初始 Trigger 数量失败: %v", err)
+	}
+	if _, err := invokeProjectTool(t, service, ctx, "project_update_finding", map[string]interface{}{
+		"finding_id":         findings[0].ID,
+		"status":             "confirmed",
+		"verification_state": "verified",
+		"evidence":           "复测确认 SQL 注入仍可利用",
+		"evidence_refs":      []string{completedToolRef(t, service, ctx, "retest-confirmed")},
+	}); err != nil {
+		t.Fatalf("确认漏洞失败: %v", err)
+	}
+	after, err := service.db.CountPendingAgentTriggers(ctx, "conv-tools")
+	if err != nil {
+		t.Fatalf("读取更新后 Trigger 数量失败: %v", err)
+	}
+	if after <= before {
+		t.Fatalf("漏洞确认后应触发 Planner: before=%d after=%d", before, after)
+	}
+}
+
+func TestWorkerCannotWriteFindingOutsideCurrentAsset(t *testing.T) {
+	service, ctx := openProjectToolService(t, true)
+	now := time.Now().UTC()
+	for _, asset := range []database.Asset{
+		{
+			ID: "asset-worker-current", ProjectID: "project-tools", OwnerUserID: "user-1",
+			Name: "当前资产", Kind: "url", Value: "https://worker-current.example.com",
+			Status: "active", Source: database.AssetSourceManual, Criticality: "high",
+			CreatedAt: now, UpdatedAt: now,
+		},
+		{
+			ID: "asset-worker-other", ProjectID: "project-tools", OwnerUserID: "user-1",
+			Name: "其他资产", Kind: "url", Value: "https://worker-other.example.com",
+			Status: "active", Source: database.AssetSourceManual, Criticality: "high",
+			CreatedAt: now, UpdatedAt: now,
+		},
+	} {
+		if err := service.db.CreateAsset(ctx, asset); err != nil {
+			t.Fatalf("创建资产失败: %v", err)
+		}
+	}
+	if err := service.db.CreateVulnerability(ctx, database.Vulnerability{
+		ID: "finding-worker-other", ProjectID: "project-tools", AssetID: "asset-worker-other",
+		OwnerUserID: "user-1", Title: "其他资产漏洞", Severity: "high", Status: "open",
+		VulnerabilityType: "SQL注入", Target: "https://worker-other.example.com/item?id=1",
+		Description: "其他资产漏洞", ReproductionSteps: "GET /item?id=1 HTTP/1.1\nHost: worker-other.example.com",
+		Evidence: "HTTP 200，响应差异", CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("创建其他资产漏洞失败: %v", err)
+	}
+	if _, err := service.db.UpsertProjectTestResult(ctx, database.ProjectTestResult{
+		ID: "hypothesis-worker-current", ProjectID: "project-tools", AssetID: "asset-worker-current",
+		Dimension: "当前假设", Technique: "http", Status: "running", IntentID: "intent-worker-current",
+		CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("创建当前 Worker 假设失败: %v", err)
+	}
+	workerCtx := execctx.WithAssetID(ctx, "asset-worker-current")
+	workerCtx = execctx.WithSubagent(workerCtx, execctx.SubagentInfo{
+		Kind: "worker", HypothesisID: "hypothesis-worker-current", IntentID: "intent-worker-current",
+	})
+	if _, err := invokeProjectTool(t, service, workerCtx, "project_update_finding", map[string]interface{}{
+		"finding_id": "finding-worker-other",
+		"status":     "fixed",
+	}); err == nil || !strings.Contains(err.Error(), "当前资产") {
+		t.Fatalf("Worker 越资产更新漏洞应被拒绝: %v", err)
+	}
+	if _, err := invokeProjectTool(t, service, workerCtx, "project_report_finding", standardFindingArgs(map[string]interface{}{
+		"asset_id":      "asset-worker-other",
+		"target":        "https://worker-other.example.com/upload",
+		"poc":           "POST /upload HTTP/1.1\nHost: worker-other.example.com",
+		"evidence":      "HTTP 200，上传成功",
+		"evidence_refs": []string{completedToolRef(t, service, ctx, "http-upload")},
+	})); err == nil || !strings.Contains(err.Error(), "当前资产") {
+		t.Fatalf("Worker 越资产上报漏洞应被拒绝: %v", err)
+	}
+}
+
+func TestWorkerFindingScopeAllowsAssetlessSourceAudit(t *testing.T) {
+	service, ctx := openProjectToolService(t, true)
+	now := time.Now().UTC()
+	if err := service.db.AddAttachment(ctx, database.Attachment{
+		ID:             "attachment-assetless-audit",
+		ConversationID: execctx.ConversationID(ctx),
+		FileName:       "source.zip",
+		MimeType:       "application/zip",
+		StoragePath:    "conv-tools/source.zip",
+		CreatedAt:      now,
+	}); err != nil {
+		t.Fatalf("创建源码附件失败: %v", err)
+	}
+	if _, err := service.db.UpsertProjectTestResult(ctx, database.ProjectTestResult{
+		ID: "hypothesis-assetless-audit", ProjectID: "project-tools", AssetID: "",
+		Dimension: "源码审计", Technique: "static", Status: "running",
+		IntentID: "intent-assetless-audit", CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("创建无资产假设失败: %v", err)
+	}
+	workerCtx := execctx.WithSubagent(ctx, execctx.SubagentInfo{
+		Kind: "worker", HypothesisID: "hypothesis-assetless-audit", IntentID: "intent-assetless-audit",
+	})
+	if err := service.enforceWorkerFindingAsset(workerCtx, "project-tools", ""); err != nil {
+		t.Fatalf("无网络资产源码审计应允许无资产漏洞写回: %v", err)
+	}
+	if err := service.enforceWorkerFindingAsset(workerCtx, "project-tools", "other-asset"); err == nil {
+		t.Fatal("无资产 Worker 不应写回资产漏洞")
 	}
 }
 

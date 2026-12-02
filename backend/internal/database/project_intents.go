@@ -2,7 +2,9 @@ package database
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
+	"log"
 	"strings"
 	"time"
 )
@@ -158,6 +160,152 @@ func (db *DB) ListProjectIntentsPage(
 		items = append(items, item)
 	}
 	return items, total, rows.Err()
+}
+
+func (db *DB) ReconcileProjectIntentStatus(
+	ctx context.Context,
+	projectID string,
+	intentID string,
+) (bool, error) {
+	projectID = strings.TrimSpace(projectID)
+	intentID = strings.TrimSpace(intentID)
+	if projectID == "" || intentID == "" {
+		return false, nil
+	}
+	var currentStatus, currentDetail, assetID string
+	err := db.QueryRowContext(
+		ctx,
+		`SELECT status, detail, asset_id FROM project_graph_nodes
+		 WHERE project_id = ? AND id = ? AND kind = 'intent'`,
+		projectID,
+		intentID,
+	).Scan(&currentStatus, &currentDetail, &assetID)
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if currentStatus == "stopped" ||
+		strings.Contains(currentDetail, AssetAccessBlockedReasonPrefix) {
+		return false, nil
+	}
+	if strings.TrimSpace(assetID) != "" {
+		blocked, err := db.ProjectAssetWorkBlocked(ctx, projectID, assetID)
+		if err != nil {
+			return false, err
+		}
+		if blocked {
+			return false, nil
+		}
+	}
+	var total, running, open, paused, done, blocked, exhausted, stopped int
+	err = db.QueryRowContext(
+		ctx,
+		`SELECT COUNT(*),
+		        COALESCE(SUM(CASE WHEN execution_state = 'running' OR status = 'running' THEN 1 ELSE 0 END), 0),
+		        COALESCE(SUM(CASE WHEN execution_state = 'open' OR status = 'untested' THEN 1 ELSE 0 END), 0),
+		        COALESCE(SUM(CASE WHEN execution_state = 'paused' OR status = 'paused' THEN 1 ELSE 0 END), 0),
+		        COALESCE(SUM(CASE WHEN execution_state = 'done' THEN 1 ELSE 0 END), 0),
+		        COALESCE(SUM(CASE WHEN execution_state = 'blocked' THEN 1 ELSE 0 END), 0),
+		        COALESCE(SUM(CASE WHEN execution_state = 'exhausted' THEN 1 ELSE 0 END), 0),
+		        COALESCE(SUM(CASE WHEN execution_state = 'stopped' THEN 1 ELSE 0 END), 0)
+		 FROM project_test_results
+		 WHERE project_id = ? AND intent_id = ?`,
+		projectID,
+		intentID,
+	).Scan(&total, &running, &open, &paused, &done, &blocked, &exhausted, &stopped)
+	if err != nil {
+		return false, err
+	}
+	if total == 0 {
+		return false, nil
+	}
+	nextStatus := ""
+	switch {
+	case running > 0:
+		nextStatus = "running"
+	case open > 0 || paused > 0:
+		nextStatus = "open"
+	case blocked > 0:
+		nextStatus = "blocked"
+	case exhausted > 0:
+		nextStatus = "exhausted"
+	case done > 0:
+		nextStatus = "done"
+	case stopped > 0:
+		nextStatus = "stopped"
+	default:
+		return false, nil
+	}
+	if nextStatus == currentStatus {
+		return false, nil
+	}
+	result, err := db.ExecContext(
+		ctx,
+		`UPDATE project_graph_nodes
+		 SET status = ?, updated_at = ?
+		 WHERE project_id = ? AND id = ? AND kind = 'intent'
+		   AND status = ? AND status <> 'stopped'`,
+		nextStatus,
+		time.Now().UTC().Unix(),
+		projectID,
+		intentID,
+		currentStatus,
+	)
+	if err != nil {
+		return false, err
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return affected > 0, nil
+}
+
+func (db *DB) ReconcileProjectIntentStatuses(
+	ctx context.Context,
+	projectID string,
+) (int, error) {
+	projectID = strings.TrimSpace(projectID)
+	if projectID == "" {
+		return 0, nil
+	}
+	rows, err := db.QueryContext(
+		ctx,
+		`SELECT DISTINCT n.id
+		 FROM project_graph_nodes n
+		 JOIN project_test_results t ON t.project_id = n.project_id AND t.intent_id = n.id
+		 WHERE n.project_id = ? AND n.kind = 'intent'`,
+		projectID,
+	)
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	intentIDs := make([]string, 0)
+	for rows.Next() {
+		var intentID string
+		if err := rows.Scan(&intentID); err != nil {
+			return 0, err
+		}
+		intentIDs = append(intentIDs, intentID)
+	}
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	changed := 0
+	for _, intentID := range intentIDs {
+		updated, err := db.ReconcileProjectIntentStatus(ctx, projectID, intentID)
+		if err != nil {
+			log.Printf("database: 修复项目意图状态失败 project=%s intent=%s: %v", projectID, intentID, err)
+			continue
+		}
+		if updated {
+			changed++
+		}
+	}
+	return changed, nil
 }
 
 func scanProjectIntent(scanner rowScanner) (ProjectIntent, error) {

@@ -576,6 +576,12 @@ func (db *DB) migrate(ctx context.Context) error {
 			campaign_task_id TEXT NOT NULL DEFAULT '',
 			feedback_json TEXT NOT NULL DEFAULT '[]',
 			last_error TEXT NOT NULL DEFAULT '',
+			error_kind TEXT NOT NULL DEFAULT '',
+			control_version INTEGER NOT NULL DEFAULT 0,
+			lease_owner TEXT NOT NULL DEFAULT '',
+			lease_until INTEGER NOT NULL DEFAULT 0,
+			retry_count INTEGER NOT NULL DEFAULT 0,
+			next_retry_at INTEGER NOT NULL DEFAULT 0,
 			started_at INTEGER NOT NULL,
 			updated_at INTEGER NOT NULL,
 			FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
@@ -917,6 +923,38 @@ func (db *DB) migrate(ctx context.Context) error {
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_assets_owner
 		 ON assets(owner_user_id, updated_at DESC)`,
+		`CREATE TABLE IF NOT EXISTS artifacts (
+			id TEXT PRIMARY KEY,
+			asset_id TEXT NOT NULL DEFAULT '',
+			project_id TEXT NOT NULL,
+			owner_user_id TEXT NOT NULL,
+			conversation_id TEXT NOT NULL DEFAULT '',
+			message_id TEXT NOT NULL DEFAULT '',
+			origin_kind TEXT NOT NULL,
+			origin_ref TEXT NOT NULL DEFAULT '',
+			original_url TEXT NOT NULL DEFAULT '',
+			original_name TEXT NOT NULL DEFAULT '',
+			storage_path TEXT NOT NULL DEFAULT '',
+			sha256 TEXT NOT NULL DEFAULT '',
+			manifest_hash TEXT NOT NULL DEFAULT '',
+			size_bytes INTEGER NOT NULL DEFAULT 0,
+			mime_type TEXT NOT NULL DEFAULT '',
+			detected_kind TEXT NOT NULL DEFAULT '',
+			artifact_group TEXT NOT NULL DEFAULT '',
+			trust_state TEXT NOT NULL DEFAULT 'quarantined',
+			inspect_state TEXT NOT NULL DEFAULT 'pending',
+			inspect_error TEXT NOT NULL DEFAULT '',
+			duplicate_of TEXT NOT NULL DEFAULT '',
+			created_at INTEGER NOT NULL,
+			updated_at INTEGER NOT NULL,
+			FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_artifacts_project
+		 ON artifacts(project_id, updated_at DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_artifacts_inspect
+		 ON artifacts(inspect_state, updated_at ASC)`,
+		`CREATE INDEX IF NOT EXISTS idx_artifacts_hash
+		 ON artifacts(project_id, sha256)`,
 		`CREATE TABLE IF NOT EXISTS project_asset_work (
 				project_id TEXT NOT NULL,
 				owner_user_id TEXT NOT NULL,
@@ -929,6 +967,7 @@ func (db *DB) migrate(ctx context.Context) error {
 				lease_conversation_id TEXT NOT NULL DEFAULT '',
 				lease_until INTEGER NOT NULL DEFAULT 0,
 				last_progress_at INTEGER NOT NULL DEFAULT 0,
+					focus_started_at INTEGER NOT NULL DEFAULT 0,
 				closeout_reason TEXT NOT NULL DEFAULT '',
 				created_at INTEGER NOT NULL,
 				updated_at INTEGER NOT NULL,
@@ -938,6 +977,46 @@ func (db *DB) migrate(ctx context.Context) error {
 			 ON project_asset_work(project_id, owner_user_id, authorization_state, work_state, priority DESC, updated_at ASC)`,
 		`CREATE INDEX IF NOT EXISTS idx_project_asset_work_lease
 			 ON project_asset_work(lease_conversation_id, lease_until)`,
+		`CREATE TABLE IF NOT EXISTS asset_http_profiles (
+			project_id TEXT NOT NULL,
+			asset_id TEXT NOT NULL,
+			owner_user_id TEXT NOT NULL,
+			input_url TEXT NOT NULL DEFAULT '',
+			final_url TEXT NOT NULL DEFAULT '',
+			scheme TEXT NOT NULL DEFAULT '',
+			host TEXT NOT NULL DEFAULT '',
+			port INTEGER NOT NULL DEFAULT 0,
+			status_code INTEGER NOT NULL DEFAULT 0,
+			title TEXT NOT NULL DEFAULT '',
+			body_length INTEGER NOT NULL DEFAULT 0,
+			body_hash TEXT NOT NULL DEFAULT '',
+			evidence_refs TEXT NOT NULL DEFAULT '[]',
+			server TEXT NOT NULL DEFAULT '',
+			content_type TEXT NOT NULL DEFAULT '',
+			redirect_location TEXT NOT NULL DEFAULT '',
+			probe_state TEXT NOT NULL DEFAULT 'pending',
+			probe_error TEXT NOT NULL DEFAULT '',
+			fingerprint TEXT NOT NULL DEFAULT '',
+			duplicate_of_asset_id TEXT NOT NULL DEFAULT '',
+			priority_score INTEGER NOT NULL DEFAULT 0,
+			priority_reason TEXT NOT NULL DEFAULT '',
+			probe_rule_version TEXT NOT NULL DEFAULT 'http-profile-v2',
+			screenshot_state TEXT NOT NULL DEFAULT 'pending',
+			screenshot_file TEXT NOT NULL DEFAULT '',
+			screenshot_size INTEGER NOT NULL DEFAULT 0,
+			screenshot_error TEXT NOT NULL DEFAULT '',
+			screenshot_attempts INTEGER NOT NULL DEFAULT 0,
+			screenshot_retry_at INTEGER NOT NULL DEFAULT 0,
+			screenshot_captured_at INTEGER NOT NULL DEFAULT 0,
+			probed_at INTEGER NOT NULL DEFAULT 0,
+			created_at INTEGER NOT NULL,
+			updated_at INTEGER NOT NULL,
+			PRIMARY KEY(project_id, asset_id)
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_asset_http_profiles_fingerprint
+		 ON asset_http_profiles(project_id, fingerprint)`,
+		`CREATE INDEX IF NOT EXISTS idx_asset_http_profiles_state
+		 ON asset_http_profiles(project_id, probe_state, updated_at DESC)`,
 		`CREATE TABLE IF NOT EXISTS vulnerabilities (
 				id TEXT PRIMARY KEY,
 				project_id TEXT NOT NULL DEFAULT '',
@@ -1213,6 +1292,8 @@ func (db *DB) migrate(ctx context.Context) error {
 				id TEXT PRIMARY KEY,
 				project_id TEXT NOT NULL,
 				asset_id TEXT NOT NULL DEFAULT '',
+				execution_scope TEXT NOT NULL DEFAULT '',
+				scope_key TEXT NOT NULL DEFAULT '',
 				dimension TEXT NOT NULL,
 				technique TEXT NOT NULL DEFAULT '',
 				status TEXT NOT NULL DEFAULT 'untested',
@@ -1222,8 +1303,19 @@ func (db *DB) migrate(ctx context.Context) error {
 				confidence INTEGER NOT NULL DEFAULT 0,
 				finding_id TEXT NOT NULL DEFAULT '',
 				intent_id TEXT NOT NULL DEFAULT '',
+				coverage_key TEXT NOT NULL DEFAULT '',
+				coverage_spec TEXT NOT NULL DEFAULT '{}',
+				work_profile TEXT NOT NULL DEFAULT 'legacy_auto',
+				profile_version INTEGER NOT NULL DEFAULT 0,
+				surface_kind TEXT NOT NULL DEFAULT '',
+				resource_class TEXT NOT NULL DEFAULT 'network',
+				coverage_schema TEXT NOT NULL DEFAULT '',
+				evidence_schema TEXT NOT NULL DEFAULT '',
 				rationale TEXT NOT NULL DEFAULT '',
 				expected_evidence TEXT NOT NULL DEFAULT '',
+				analysis_phase TEXT NOT NULL DEFAULT '',
+				requires_json TEXT NOT NULL DEFAULT '[]',
+				produces_json TEXT NOT NULL DEFAULT '[]',
 				priority INTEGER NOT NULL DEFAULT 0,
 				parent_finding_id TEXT NOT NULL DEFAULT '',
 				attempts INTEGER NOT NULL DEFAULT 0,
@@ -1231,6 +1323,7 @@ func (db *DB) migrate(ctx context.Context) error {
 				execution_state TEXT NOT NULL DEFAULT 'open',
 				outcome_state TEXT NOT NULL DEFAULT 'unknown',
 				state_reason TEXT NOT NULL DEFAULT '',
+				failure_category TEXT NOT NULL DEFAULT '',
 				last_worker_session_id TEXT NOT NULL DEFAULT '',
 				last_started_at INTEGER NOT NULL DEFAULT 0,
 				last_finished_at INTEGER NOT NULL DEFAULT 0,
@@ -1340,10 +1433,91 @@ func (db *DB) migrate(ctx context.Context) error {
 			sql: `ALTER TABLE agent_orchestrations
 				ADD COLUMN message_id TEXT NOT NULL DEFAULT ''`,
 		},
+		{
+			name: "error_kind",
+			sql: `ALTER TABLE agent_orchestrations
+				ADD COLUMN error_kind TEXT NOT NULL DEFAULT ''`,
+		},
+		{
+			name: "control_version",
+			sql: `ALTER TABLE agent_orchestrations
+				ADD COLUMN control_version INTEGER NOT NULL DEFAULT 0`,
+		},
+		{
+			name: "lease_owner",
+			sql: `ALTER TABLE agent_orchestrations
+				ADD COLUMN lease_owner TEXT NOT NULL DEFAULT ''`,
+		},
+		{
+			name: "lease_until",
+			sql: `ALTER TABLE agent_orchestrations
+				ADD COLUMN lease_until INTEGER NOT NULL DEFAULT 0`,
+		},
+		{
+			name: "retry_count",
+			sql: `ALTER TABLE agent_orchestrations
+				ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0`,
+		},
+		{
+			name: "next_retry_at",
+			sql: `ALTER TABLE agent_orchestrations
+				ADD COLUMN next_retry_at INTEGER NOT NULL DEFAULT 0`,
+		},
 	} {
 		if err := db.ensureColumn(
 			ctx,
 			"agent_orchestrations",
+			column.name,
+			column.sql,
+		); err != nil {
+			return err
+		}
+	}
+	if _, err := db.ExecContext(
+		ctx,
+		`CREATE INDEX IF NOT EXISTS idx_agent_orchestrations_supervision
+		 ON agent_orchestrations(status, next_retry_at, updated_at ASC)`,
+	); err != nil {
+		return fmt.Errorf("database migration: create orchestration supervision index: %w", err)
+	}
+	for _, column := range []struct {
+		name string
+		sql  string
+	}{
+		{
+			name: "work_profile",
+			sql: `ALTER TABLE project_test_results
+				ADD COLUMN work_profile TEXT NOT NULL DEFAULT 'legacy_auto'`,
+		},
+		{
+			name: "profile_version",
+			sql: `ALTER TABLE project_test_results
+				ADD COLUMN profile_version INTEGER NOT NULL DEFAULT 0`,
+		},
+		{
+			name: "surface_kind",
+			sql: `ALTER TABLE project_test_results
+				ADD COLUMN surface_kind TEXT NOT NULL DEFAULT ''`,
+		},
+		{
+			name: "resource_class",
+			sql: `ALTER TABLE project_test_results
+				ADD COLUMN resource_class TEXT NOT NULL DEFAULT 'network'`,
+		},
+		{
+			name: "coverage_schema",
+			sql: `ALTER TABLE project_test_results
+				ADD COLUMN coverage_schema TEXT NOT NULL DEFAULT ''`,
+		},
+		{
+			name: "evidence_schema",
+			sql: `ALTER TABLE project_test_results
+				ADD COLUMN evidence_schema TEXT NOT NULL DEFAULT ''`,
+		},
+	} {
+		if err := db.ensureColumn(
+			ctx,
+			"project_test_results",
 			column.name,
 			column.sql,
 		); err != nil {
@@ -1785,6 +1959,12 @@ func (db *DB) migrate(ctx context.Context) error {
 	testResultColumns := map[string]string{
 		"rationale":              "ALTER TABLE project_test_results ADD COLUMN rationale TEXT NOT NULL DEFAULT ''",
 		"expected_evidence":      "ALTER TABLE project_test_results ADD COLUMN expected_evidence TEXT NOT NULL DEFAULT ''",
+		"analysis_phase":         "ALTER TABLE project_test_results ADD COLUMN analysis_phase TEXT NOT NULL DEFAULT ''",
+		"requires_json":          "ALTER TABLE project_test_results ADD COLUMN requires_json TEXT NOT NULL DEFAULT '[]'",
+		"produces_json":          "ALTER TABLE project_test_results ADD COLUMN produces_json TEXT NOT NULL DEFAULT '[]'",
+		"execution_scope":        "ALTER TABLE project_test_results ADD COLUMN execution_scope TEXT NOT NULL DEFAULT ''",
+		"scope_key":              "ALTER TABLE project_test_results ADD COLUMN scope_key TEXT NOT NULL DEFAULT ''",
+		"intent_id":              "ALTER TABLE project_test_results ADD COLUMN intent_id TEXT NOT NULL DEFAULT ''",
 		"priority":               "ALTER TABLE project_test_results ADD COLUMN priority INTEGER NOT NULL DEFAULT 0",
 		"parent_finding_id":      "ALTER TABLE project_test_results ADD COLUMN parent_finding_id TEXT NOT NULL DEFAULT ''",
 		"attempts":               "ALTER TABLE project_test_results ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0",
@@ -1792,16 +1972,91 @@ func (db *DB) migrate(ctx context.Context) error {
 		"execution_state":        "ALTER TABLE project_test_results ADD COLUMN execution_state TEXT NOT NULL DEFAULT 'open'",
 		"outcome_state":          "ALTER TABLE project_test_results ADD COLUMN outcome_state TEXT NOT NULL DEFAULT 'unknown'",
 		"state_reason":           "ALTER TABLE project_test_results ADD COLUMN state_reason TEXT NOT NULL DEFAULT ''",
+		"failure_category":       "ALTER TABLE project_test_results ADD COLUMN failure_category TEXT NOT NULL DEFAULT ''",
 		"last_worker_session_id": "ALTER TABLE project_test_results ADD COLUMN last_worker_session_id TEXT NOT NULL DEFAULT ''",
 		"last_started_at":        "ALTER TABLE project_test_results ADD COLUMN last_started_at INTEGER NOT NULL DEFAULT 0",
 		"last_finished_at":       "ALTER TABLE project_test_results ADD COLUMN last_finished_at INTEGER NOT NULL DEFAULT 0",
+		"created_at":             "ALTER TABLE project_test_results ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0",
 		"origin_conversation_id": "ALTER TABLE project_test_results ADD COLUMN origin_conversation_id TEXT NOT NULL DEFAULT ''",
 		"origin_run_id":          "ALTER TABLE project_test_results ADD COLUMN origin_run_id TEXT NOT NULL DEFAULT ''",
+		"coverage_key":           "ALTER TABLE project_test_results ADD COLUMN coverage_key TEXT NOT NULL DEFAULT ''",
+		"coverage_spec":          "ALTER TABLE project_test_results ADD COLUMN coverage_spec TEXT NOT NULL DEFAULT '{}'",
 	}
 	for column, statement := range testResultColumns {
 		if err := db.ensureColumn(ctx, "project_test_results", column, statement); err != nil {
 			return err
 		}
+	}
+	if _, err := db.ExecContext(ctx, `DROP INDEX IF EXISTS idx_project_test_results_unique`); err != nil {
+		return err
+	}
+	deduplicatedInventories, err := db.deduplicateActiveAuditInventories(ctx)
+	if err != nil {
+		return err
+	}
+	if deduplicatedInventories > 0 {
+		log.Printf("database: 重复活跃 Inventory 已收敛 blocked=%d", deduplicatedInventories)
+	}
+	for _, statement := range []string{
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_project_test_results_legacy_unique
+		 ON project_test_results(project_id, asset_id, dimension, technique)
+		 WHERE coverage_key = ''`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_project_test_results_coverage_unique
+		 ON project_test_results(project_id, asset_id, coverage_key)
+		 WHERE coverage_key <> ''`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_project_test_results_audit_inventory_unique
+		 ON project_test_results(project_id, asset_id)
+		 WHERE analysis_phase = 'inventory'
+		   AND execution_state IN ('open', 'running', 'paused')`,
+	} {
+		if _, err := db.ExecContext(ctx, statement); err != nil {
+			return err
+		}
+	}
+	assetWorkColumns := map[string]string{
+		"focus_started_at": "ALTER TABLE project_asset_work ADD COLUMN focus_started_at INTEGER NOT NULL DEFAULT 0",
+	}
+	for column, statement := range assetWorkColumns {
+		if err := db.ensureColumn(ctx, "project_asset_work", column, statement); err != nil {
+			return err
+		}
+	}
+	if _, err := db.ExecContext(
+		ctx,
+		`UPDATE project_asset_work
+		 SET focus_started_at = updated_at
+		 WHERE focus_started_at = 0
+		   AND work_state IN ('active', 'testing', 'needs_followup')`,
+	); err != nil {
+		return err
+	}
+	assetHTTPProfileColumns := map[string]string{
+		"evidence_refs":          "ALTER TABLE asset_http_profiles ADD COLUMN evidence_refs TEXT NOT NULL DEFAULT '[]'",
+		"screenshot_state":       "ALTER TABLE asset_http_profiles ADD COLUMN screenshot_state TEXT NOT NULL DEFAULT 'pending'",
+		"screenshot_file":        "ALTER TABLE asset_http_profiles ADD COLUMN screenshot_file TEXT NOT NULL DEFAULT ''",
+		"screenshot_size":        "ALTER TABLE asset_http_profiles ADD COLUMN screenshot_size INTEGER NOT NULL DEFAULT 0",
+		"screenshot_error":       "ALTER TABLE asset_http_profiles ADD COLUMN screenshot_error TEXT NOT NULL DEFAULT ''",
+		"screenshot_attempts":    "ALTER TABLE asset_http_profiles ADD COLUMN screenshot_attempts INTEGER NOT NULL DEFAULT 0",
+		"screenshot_retry_at":    "ALTER TABLE asset_http_profiles ADD COLUMN screenshot_retry_at INTEGER NOT NULL DEFAULT 0",
+		"screenshot_captured_at": "ALTER TABLE asset_http_profiles ADD COLUMN screenshot_captured_at INTEGER NOT NULL DEFAULT 0",
+	}
+	for column, statement := range assetHTTPProfileColumns {
+		if err := db.ensureColumn(ctx, "asset_http_profiles", column, statement); err != nil {
+			return err
+		}
+	}
+	if _, err := db.ExecContext(
+		ctx,
+		`CREATE INDEX IF NOT EXISTS idx_asset_http_profiles_screenshot_queue
+		 ON asset_http_profiles(screenshot_state, screenshot_retry_at, priority_score DESC, updated_at ASC)`,
+	); err != nil {
+		return err
+	}
+	if err := db.rescoreLegacyAssetHTTPProfiles(ctx); err != nil {
+		return err
+	}
+	if err := db.syncHTTPProfileAssetWork(ctx); err != nil {
+		return err
 	}
 	if _, err := db.ExecContext(
 		ctx,
@@ -1839,10 +2094,40 @@ func (db *DB) migrate(ctx context.Context) error {
 	); err != nil {
 		return err
 	}
+	scopedAuditTasks, err := db.backfillProjectExecutionScopes(ctx)
+	if err != nil {
+		return err
+	}
+	if scopedAuditTasks > 0 {
+		log.Printf("database: 项目任务执行域回填完成 updated=%d", scopedAuditTasks)
+	}
+	backfilledAuditTasks, err := db.backfillLegacyAuditDependencies(ctx)
+	if err != nil {
+		return err
+	}
+	if backfilledAuditTasks > 0 {
+		log.Printf("database: 旧审计任务迁移完成 blocked=%d", backfilledAuditTasks)
+	}
+	reconciledAuditProducers, err := db.ReconcileAuditFactProducerDeclarations(ctx)
+	if err != nil {
+		return err
+	}
+	if reconciledAuditProducers > 0 {
+		log.Printf("database: 审计 Fact 生产者声明回填完成 updated=%d", reconciledAuditProducers)
+	}
 	if _, err := db.ExecContext(
 		ctx,
 		`CREATE INDEX IF NOT EXISTS idx_project_test_results_execution
 		 ON project_test_results(project_id, execution_state, priority DESC, updated_at DESC)`,
+	); err != nil {
+		return err
+	}
+	if _, err := db.ExecContext(
+		ctx,
+		`CREATE INDEX IF NOT EXISTS idx_project_test_results_scope_queue
+		 ON project_test_results(
+		   project_id, execution_scope, execution_state, priority DESC, created_at ASC
+		 )`,
 	); err != nil {
 		return err
 	}
@@ -2247,6 +2532,360 @@ func (db *DB) dropColumnIfExists(ctx context.Context, table, column string) erro
 	}
 	_, err = db.ExecContext(ctx, `ALTER TABLE `+table+` DROP COLUMN `+column)
 	return err
+}
+
+func (db *DB) backfillProjectExecutionScopes(ctx context.Context) (int, error) {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	result, err := tx.ExecContext(
+		ctx,
+		`UPDATE project_test_results
+		 SET execution_scope = CASE
+		       WHEN asset_id <> '' AND EXISTS (
+		         SELECT 1 FROM assets a
+		         WHERE a.id = project_test_results.asset_id
+		           AND a.project_id = project_test_results.project_id
+		           AND a.kind IN ('url', 'domain', 'ip', 'host')
+		       ) THEN 'web_asset'
+		       WHEN asset_id <> '' AND EXISTS (
+		         SELECT 1 FROM assets a
+		         WHERE a.id = project_test_results.asset_id
+		           AND a.project_id = project_test_results.project_id
+		           AND a.kind IN ('source', 'artifact')
+		       ) THEN 'artifact'
+		       WHEN asset_id = '' AND (
+		         analysis_phase <> ''
+		         OR work_profile IN ('source_audit', 'binary_static', 'binary_dynamic')
+		         OR (
+		           EXISTS (
+		             SELECT 1 FROM assets a
+		             WHERE a.project_id = project_test_results.project_id
+		               AND a.kind IN ('source', 'artifact')
+		           )
+		           AND NOT EXISTS (
+		             SELECT 1 FROM assets a
+		             WHERE a.project_id = project_test_results.project_id
+		               AND a.kind IN ('url', 'domain', 'ip', 'host')
+		           )
+		         )
+		       ) THEN 'artifact'
+		       ELSE 'project'
+		     END,
+		     updated_at = CAST(strftime('%s','now') AS INTEGER)
+		 WHERE execution_scope = ''`,
+	)
+	if err != nil {
+		return 0, err
+	}
+	if _, err := tx.ExecContext(
+		ctx,
+		`UPDATE project_test_results
+		 SET scope_key = CASE
+		       WHEN execution_scope IN ('web_asset', 'artifact') AND asset_id <> ''
+		         THEN 'asset:' || asset_id
+		       WHEN execution_scope = 'artifact'
+		         THEN 'artifact:project:' || project_id
+		       ELSE 'project:' || project_id
+		     END
+		 WHERE execution_scope <> '' AND scope_key = ''`,
+	); err != nil {
+		return 0, err
+	}
+	if _, err := tx.ExecContext(
+		ctx,
+		`UPDATE project_test_results
+		 SET work_profile = 'source_audit'
+		 WHERE execution_scope = 'artifact' AND work_profile = 'legacy_auto'`,
+	); err != nil {
+		return 0, err
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return int(affected), nil
+}
+
+func (db *DB) deduplicateActiveAuditInventories(ctx context.Context) (int, error) {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, `DROP TABLE IF EXISTS temp.audit_inventory_duplicates`); err != nil {
+		return 0, err
+	}
+	if _, err := tx.ExecContext(
+		ctx,
+		`CREATE TEMP TABLE audit_inventory_duplicates (
+		   hypothesis_id TEXT PRIMARY KEY,
+		   intent_id TEXT NOT NULL,
+		   project_id TEXT NOT NULL
+		 )`,
+	); err != nil {
+		return 0, err
+	}
+	if _, err := tx.ExecContext(
+		ctx,
+		`INSERT INTO audit_inventory_duplicates (hypothesis_id, intent_id, project_id)
+		 SELECT id, intent_id, project_id
+		 FROM (
+		   SELECT
+		     id,
+		     intent_id,
+		     project_id,
+		     ROW_NUMBER() OVER (
+		       PARTITION BY project_id, asset_id
+		       ORDER BY
+		         CASE execution_state
+		           WHEN 'running' THEN 0
+		           WHEN 'open' THEN 1
+		           WHEN 'paused' THEN 2
+		           ELSE 3
+		         END,
+		         priority DESC,
+		         created_at ASC,
+		         id ASC
+		     ) AS row_number
+		   FROM project_test_results
+		   WHERE analysis_phase = 'inventory'
+		     AND execution_state IN ('open', 'running', 'paused')
+		 )
+		 WHERE row_number > 1`,
+	); err != nil {
+		return 0, err
+	}
+	var affected int
+	if err := tx.QueryRowContext(
+		ctx,
+		`SELECT COUNT(*) FROM audit_inventory_duplicates`,
+	).Scan(&affected); err != nil {
+		return 0, err
+	}
+	if affected == 0 {
+		if _, err := tx.ExecContext(ctx, `DROP TABLE audit_inventory_duplicates`); err != nil {
+			return 0, err
+		}
+		if err := tx.Commit(); err != nil {
+			return 0, err
+		}
+		return 0, nil
+	}
+	const reason = "duplicate_active_inventory"
+	if _, err := tx.ExecContext(
+		ctx,
+		`UPDATE project_graph_nodes
+		 SET status = 'blocked',
+		     detail = CASE
+		       WHEN TRIM(detail) = '' THEN ?
+		       ELSE detail || char(10) || char(10) || ?
+		     END,
+		     updated_at = CAST(strftime('%s','now') AS INTEGER)
+		 WHERE kind = 'intent'
+		   AND id IN (
+		     SELECT intent_id FROM audit_inventory_duplicates WHERE intent_id <> ''
+		   )`,
+		reason,
+		reason,
+	); err != nil {
+		return 0, err
+	}
+	if _, err := tx.ExecContext(
+		ctx,
+		`UPDATE project_test_results
+		 SET status = 'blocked',
+		     execution_state = 'blocked',
+		     state_reason = ?,
+		     last_finished_at = CAST(strftime('%s','now') AS INTEGER),
+		     updated_at = CAST(strftime('%s','now') AS INTEGER)
+		 WHERE id IN (SELECT hypothesis_id FROM audit_inventory_duplicates)`,
+		reason,
+	); err != nil {
+		return 0, err
+	}
+	if _, err := tx.ExecContext(
+		ctx,
+		`INSERT INTO audit_logs (
+		   id, user_id, username, action, resource_type, resource_id, result, detail, created_at
+		 )
+		 SELECT
+		   lower(hex(randomblob(16))),
+		   '',
+		   'system:audit-dag-migration',
+		   'audit_dag.inventory_deduplicated',
+		   'project',
+		   project_id,
+		   'success',
+		   'blocked_duplicates=' || COUNT(*),
+		   CAST(strftime('%s','now') AS INTEGER)
+		 FROM audit_inventory_duplicates
+		 GROUP BY project_id`,
+	); err != nil {
+		return 0, err
+	}
+	if _, err := tx.ExecContext(ctx, `DROP TABLE audit_inventory_duplicates`); err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return affected, nil
+}
+
+func (db *DB) backfillLegacyAuditDependencies(ctx context.Context) (int, error) {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	const reason = "dependency_wait:infra/artifact/inventory"
+	if _, err := tx.ExecContext(ctx, `DROP TABLE IF EXISTS temp.audit_dag_backfill`); err != nil {
+		return 0, err
+	}
+	if _, err := tx.ExecContext(
+		ctx,
+		`CREATE TEMP TABLE audit_dag_backfill (
+		   hypothesis_id TEXT PRIMARY KEY,
+		   intent_id TEXT NOT NULL,
+		   project_id TEXT NOT NULL
+		 )`,
+	); err != nil {
+		return 0, err
+	}
+	if _, err := tx.ExecContext(
+		ctx,
+		`INSERT OR IGNORE INTO audit_dag_backfill (hypothesis_id, intent_id, project_id)
+		 SELECT t.id, t.intent_id, t.project_id
+		 FROM project_test_results t
+		 LEFT JOIN assets a ON a.id = t.asset_id AND a.project_id = t.project_id
+		 WHERE t.analysis_phase = ''
+		   AND t.requires_json IN ('', '[]')
+		   AND t.execution_state IN ('open', 'running', 'paused')
+		   AND (
+		     a.kind IN ('source', 'artifact')
+		     OR t.work_profile IN ('source_audit', 'binary_static', 'binary_dynamic')
+		     OR (
+		       t.asset_id = ''
+		       AND EXISTS (
+		         SELECT 1 FROM artifacts artifact
+		         WHERE artifact.project_id = t.project_id
+		       )
+		     )
+		   )
+		   AND NOT EXISTS (
+		     SELECT 1 FROM project_facts f
+		     WHERE f.project_id = t.project_id
+		       AND f.asset_id = t.asset_id
+		       AND f.key = 'infra/artifact/inventory'
+		       AND f.valid_to = 0
+		       AND f.tainted = 0
+		       AND f.confidence >= 70
+		       AND TRIM(f.evidence) <> ''
+		       AND f.contradicted_by = ''
+		       AND f.conflict_reason = ''
+		       AND EXISTS (
+		         SELECT 1 FROM project_test_results producer
+		         WHERE producer.project_id = f.project_id
+		           AND producer.asset_id = f.asset_id
+		           AND producer.intent_id <> ''
+		           AND producer.status NOT IN ('blocked', 'stopped')
+		           AND producer.execution_state NOT IN ('blocked', 'stopped')
+		           AND instr(f.relation, 'intent:' || producer.intent_id) > 0
+		           AND EXISTS (
+		             SELECT 1
+		             FROM json_each(
+		               CASE WHEN json_valid(producer.produces_json)
+		                    THEN producer.produces_json ELSE '[]' END
+		             )
+		             WHERE value = f.key
+		           )
+		       )
+		   )`,
+	); err != nil {
+		return 0, err
+	}
+	var affected int
+	if err := tx.QueryRowContext(
+		ctx,
+		`SELECT COUNT(*) FROM audit_dag_backfill`,
+	).Scan(&affected); err != nil {
+		return 0, err
+	}
+	if affected == 0 {
+		if _, err := tx.ExecContext(ctx, `DROP TABLE temp.audit_dag_backfill`); err != nil {
+			return 0, err
+		}
+		if err := tx.Commit(); err != nil {
+			return 0, err
+		}
+		return 0, nil
+	}
+	if _, err := tx.ExecContext(
+		ctx,
+		`UPDATE project_graph_nodes
+		 SET status = 'blocked',
+		     detail = CASE
+		       WHEN TRIM(detail) = '' THEN ?
+		       ELSE detail || char(10) || char(10) || ?
+		     END,
+		     updated_at = CAST(strftime('%s','now') AS INTEGER)
+		 WHERE kind = 'intent'
+		   AND id IN (
+		     SELECT intent_id FROM audit_dag_backfill WHERE intent_id <> ''
+		   )`,
+		reason,
+		reason,
+	); err != nil {
+		return 0, err
+	}
+	if _, err := tx.ExecContext(
+		ctx,
+		`UPDATE project_test_results
+		 SET status = 'blocked',
+		     execution_state = 'blocked',
+		     analysis_phase = 'legacy_analysis',
+		     requires_json = '["infra/artifact/inventory"]',
+		     state_reason = ?,
+		     last_finished_at = CAST(strftime('%s','now') AS INTEGER),
+		     updated_at = CAST(strftime('%s','now') AS INTEGER)
+		 WHERE id IN (SELECT hypothesis_id FROM audit_dag_backfill)`,
+		reason,
+	); err != nil {
+		return 0, err
+	}
+	if _, err := tx.ExecContext(
+		ctx,
+		`INSERT INTO audit_logs (
+		   id, user_id, username, action, resource_type, resource_id, result, detail, created_at
+		 )
+		 SELECT
+		   lower(hex(randomblob(16))),
+		   '',
+		   'system:audit-dag-migration',
+		   'audit_dag.legacy_backfill',
+		   'project',
+		   project_id,
+		   'success',
+		   'blocked_hypotheses=' || COUNT(*),
+		   CAST(strftime('%s','now') AS INTEGER)
+		 FROM audit_dag_backfill
+		 GROUP BY project_id`,
+	); err != nil {
+		return 0, err
+	}
+	if _, err := tx.ExecContext(ctx, `DROP TABLE audit_dag_backfill`); err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return affected, nil
 }
 
 func scanUser(row *sql.Row) (*User, error) {

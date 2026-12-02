@@ -3,6 +3,7 @@ package agent
 import (
 	"regexp"
 	"strings"
+	"time"
 )
 
 const (
@@ -10,6 +11,8 @@ const (
 	maxActiveHintsPerAsset     = 10
 	maxActiveIntentsPerProject = 100
 	maxActiveHintsPerProject   = 100
+	maxAssetHypothesesPerFocus = 30
+	assetFocusBudget           = 120 * time.Minute
 )
 
 var graphNodeDateSuffix = regexp.MustCompile(`[\(\[]?20\d{6}[\)\]]?$`)

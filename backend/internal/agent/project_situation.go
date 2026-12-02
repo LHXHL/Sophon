@@ -35,6 +35,7 @@ const projectWritebackGuidance = `
 项目工具能力（按需使用，不是完成条件）：
 - project_* 工具可读取或维护当前项目的资产、事实、测试、漏洞、审计记录、意图、目标和攻击链。
 - 需要完整上下文时可使用 project_list(resource=facts/findings) 或 project_get(resource=graph_node) 读取明细。
+- project_report_finding 返回 pending draftId 时，可直接把 draftId 作为 confirmed 测试的 finding_id；禁止 sleep、轮询等待或重复上报，后台完成后会自动迁移正式 finding ID。
 - 工具参数以实际 schema 为准；是否使用、何时使用和执行顺序由你根据用户请求决定。`
 
 func (s *Service) projectSituation(ctx context.Context, projectID, userID string) string {

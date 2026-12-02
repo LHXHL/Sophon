@@ -13,6 +13,7 @@ import (
 
 	agentpkg "sophon/internal/agent"
 	agentrolepkg "sophon/internal/agentrole"
+	artifactspkg "sophon/internal/artifacts"
 	"sophon/internal/auth"
 	"sophon/internal/config"
 	"sophon/internal/database"
@@ -32,14 +33,15 @@ import (
 )
 
 type App struct {
-	config  config.Config
-	router  *gin.Engine
-	db      *database.DB
-	mcp     *mcpclient.Manager
-	storage *storagepkg.Service
-	tasks   *task.Manager
-	events  *observability.Emitter
-	agent   *agentpkg.Service
+	config    config.Config
+	router    *gin.Engine
+	db        *database.DB
+	mcp       *mcpclient.Manager
+	storage   *storagepkg.Service
+	tasks     *task.Manager
+	events    *observability.Emitter
+	agent     *agentpkg.Service
+	artifacts *artifactspkg.Manager
 }
 
 func New(cfg config.Config) (*App, error) {
@@ -225,17 +227,34 @@ func New(cfg config.Config) (*App, error) {
 	go func() {
 		recoveryCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		recovered, err := agentService.RecoverBlockedIntentAlternatives(recoveryCtx)
+		projectIDs, err := db.ListActiveProjectIDs(recoveryCtx)
 		if err != nil {
-			log.Printf("recover blocked intent alternatives: %v", err)
+			log.Printf("reconcile project intent statuses: %v", err)
 			return
 		}
-		if recovered > 0 {
-			log.Printf("recover blocked intent alternatives: 已派生 %d 条替代路径", recovered)
+		reconciled := 0
+		for _, projectID := range projectIDs {
+			changed, err := db.ReconcileProjectIntentStatuses(recoveryCtx, projectID)
+			if err != nil {
+				log.Printf("reconcile project intent statuses project=%s: %v", projectID, err)
+				continue
+			}
+			reconciled += changed
+		}
+		if reconciled > 0 {
+			log.Printf("reconcile project intent statuses: 已修复 %d 条意图状态", reconciled)
 		}
 	}()
 	taskManager := task.NewManagerWithLimit(cfg.AgentMaxConcurrentSessions)
 	storageService := storagepkg.NewService(db, cfg.Storage, cfg.DataDir)
+	var artifactManager *artifactspkg.Manager
+	if cfg.ArtifactIngestEnabled {
+		artifactManager = artifactspkg.NewManager(db, artifactspkg.Options{
+			Root: storageService.ArtifactRoot(),
+		})
+	}
+	agentService.SetArtifactManager(artifactManager)
+	agentService.SetAssetScreenshotStorage(storageService)
 	chatUploadsDir := filepath.Join(storageService.ArtifactRoot(), "chat_uploads")
 
 	health := handler.NewHealthHandler(cfg.Version)
@@ -278,6 +297,12 @@ func New(cfg config.Config) (*App, error) {
 	attachmentHandler := handler.NewAttachmentHandler(
 		db,
 		chatUploadsDir,
+	)
+	attachmentHandler.SetArtifactManager(artifactManager)
+	artifactHandler := handler.NewArtifactHandler(
+		db,
+		artifactManager,
+		storageService.ArtifactRoot(),
 	)
 	zhiziHandler := handler.NewZhiziHandler(db, zhizipkg.NewExecutor(db))
 
@@ -408,6 +433,7 @@ func New(cfg config.Config) (*App, error) {
 	protected.GET("/projects/:id/asset-overview", projectHandler.ListAssetOverview)
 	protected.GET("/projects/:id/evidence-gaps", projectHandler.ListEvidenceGaps)
 	protected.GET("/projects/:id/asset-work", projectHandler.ListAssetWork)
+	protected.GET("/projects/:id/asset-http-profiles", projectHandler.ListAssetHTTPProfiles)
 	protected.GET("/projects/:id/assets/:assetId/closeout", projectHandler.AssetCloseout)
 	protected.POST("/projects/:id/assets/:assetId/stop", projectHandler.StopAssetWork)
 	protected.POST("/projects/:id/assets/:assetId/reopen", projectHandler.ReopenAssetWork)
@@ -440,9 +466,18 @@ func New(cfg config.Config) (*App, error) {
 
 	protected.POST("/assets", businessHandler.CreateAsset)
 	protected.GET("/assets", businessHandler.ListAssets)
+	protected.GET("/assets/:id/screenshot", businessHandler.AssetScreenshot)
 	protected.GET("/assets/:id/delete-impact", businessHandler.AssetDeleteImpact)
 	protected.PUT("/assets/:id", businessHandler.UpdateAsset)
 	protected.DELETE("/assets/:id", businessHandler.DeleteAsset)
+	protected.POST("/projects/:id/artifacts/upload", artifactHandler.Upload)
+	protected.POST("/projects/:id/artifacts/from-url", artifactHandler.FromURL)
+	protected.POST("/projects/:id/artifacts/from-path", artifactHandler.FromPath)
+	protected.POST("/projects/:id/artifacts/register-discovered", artifactHandler.RegisterDiscovered)
+	protected.GET("/projects/:id/artifacts", artifactHandler.List)
+	protected.GET("/artifacts/:id", artifactHandler.Get)
+	protected.POST("/artifacts/:id/retry", artifactHandler.Retry)
+	protected.DELETE("/artifacts/:id", artifactHandler.Delete)
 
 	protected.POST("/vulnerabilities", businessHandler.CreateVulnerability)
 	protected.GET("/vulnerabilities", businessHandler.ListVulnerabilities)
@@ -535,14 +570,15 @@ func New(cfg config.Config) (*App, error) {
 	}
 
 	return &App{
-		config:  cfg,
-		router:  router,
-		db:      db,
-		mcp:     mcpManager,
-		storage: storageService,
-		tasks:   taskManager,
-		events:  events,
-		agent:   agentService,
+		config:    cfg,
+		router:    router,
+		db:        db,
+		mcp:       mcpManager,
+		storage:   storageService,
+		tasks:     taskManager,
+		events:    events,
+		agent:     agentService,
+		artifacts: artifactManager,
 	}, nil
 }
 
@@ -662,6 +698,9 @@ func (a *App) Run(ctx context.Context) error {
 	runCtx, stop := context.WithCancel(ctx)
 	defer stop()
 	defer func() {
+		if a.artifacts != nil {
+			a.artifacts.Wait()
+		}
 		if a.mcp != nil {
 			_ = a.mcp.Close()
 		}
@@ -680,8 +719,14 @@ func (a *App) Run(ctx context.Context) error {
 		a.storage.Start(runCtx)
 	}
 	if a.agent != nil {
+		if a.artifacts != nil {
+			a.artifacts.Start(runCtx)
+		}
+		a.agent.StartOrchestrationSupervisor(runCtx)
 		a.agent.StartVulnerabilityDraftWorker(runCtx)
 		a.agent.StartBackgroundUpdateWorker(runCtx)
+		a.agent.StartAssetHTTPTriageWorker(runCtx)
+		a.agent.StartAssetScreenshotWorker(runCtx)
 	}
 
 	server := &http.Server{
@@ -721,6 +766,12 @@ func (a *App) Run(ctx context.Context) error {
 		}
 		if err := a.agent.WaitForBackgroundUpdateWorker(waitCtx); err != nil {
 			log.Printf("shutdown: 后台进展 Worker 等待超时: %v", err)
+		}
+		if err := a.agent.WaitForAssetHTTPTriageWorker(waitCtx); err != nil {
+			log.Printf("shutdown: 资产 HTTP Triage Worker 等待超时: %v", err)
+		}
+		if err := a.agent.WaitForAssetScreenshotWorker(waitCtx); err != nil {
+			log.Printf("shutdown: 资产截图 Worker 等待超时: %v", err)
 		}
 		cancelWait()
 	}

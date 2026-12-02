@@ -180,6 +180,25 @@ func (p *llmKeyPool) markSuccess(index int) {
 	p.keys[index].successes++
 }
 
+func (p *llmKeyPool) confirmHealthy(value string) {
+	if p == nil {
+		return
+	}
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for index := range p.keys {
+		if p.keys[index].value != value {
+			continue
+		}
+		p.keys[index].cooldownUntil = time.Time{}
+		p.keys[index].lastFailure = llmKeyFailureNone
+	}
+}
+
 func (p *llmKeyPool) markFailure(index int, failure llmKeyFailure, retryAfter time.Duration) {
 	if p == nil {
 		return

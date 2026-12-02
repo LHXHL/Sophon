@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	agentpkg "sophon/internal/agent"
 	"sophon/internal/database"
@@ -46,6 +47,17 @@ type projectCampaignController interface {
 
 type assetAgentController interface {
 	StopAssetWorkers(string, string, string) int
+	WakeProjectOrchestrations(string) int
+}
+
+type assetIntakeController interface {
+	IngestProjectAssets(
+		context.Context,
+		string,
+		string,
+		[]agentpkg.AssetIntakeInput,
+	) (*agentpkg.AssetIntakeResult, error)
+	RequestAssetHTTPTriage(context.Context, string, string) error
 }
 
 func respondVulnerabilityReviewFailure(c *gin.Context, err error) {
@@ -72,6 +84,7 @@ type BusinessHandler struct {
 	jobs                   conversationJobCanceller
 	projectAgentController projectAgentController
 	assetAgentController   assetAgentController
+	assetIntakeController  assetIntakeController
 	projectCampaigns       projectCampaignController
 	vulnerabilityReviewer  VulnerabilityReviewer
 }
@@ -105,13 +118,16 @@ func NewBusinessHandler(
 	if controller, ok := jobs.(assetAgentController); ok {
 		handler.assetAgentController = controller
 	}
+	if controller, ok := jobs.(assetIntakeController); ok {
+		handler.assetIntakeController = controller
+	}
 	return handler
 }
 
 const (
-	projectGoalsMaxRunes = 2000
-	projectScopeMaxRunes = 4000
-	defaultProjectGoals  = `资产扩展：可以扫描端口、可以扫描域名
+	projectGoalsMaxRunes   = 2000
+	projectRequestMaxBytes = 5 << 20
+	defaultProjectGoals    = `资产扩展：可以扫描端口、可以扫描域名
 漏洞目标：任意有效的、可利用的漏洞。优先sql注入、未授权访问、信息泄露、文件上传、命令执行、反序列化
 权限目标：sql权限、web管理员权限、webshell、shell等。上传webshell、上传payload 不属于高危操作
 安全红线：
@@ -139,15 +155,24 @@ func normalizeProjectStatus(value string) (string, bool) {
 	return status, true
 }
 
-// validateProjectBrief 校验项目目标与资产范围长度。
-func validateProjectBrief(goals, scope string) error {
+// validateProjectBrief 校验项目目标长度。资产范围不设置业务长度上限。
+func validateProjectBrief(goals string) error {
 	if len([]rune(strings.TrimSpace(goals))) > projectGoalsMaxRunes {
 		return fmt.Errorf("项目目标不能超过 %d 个字符", projectGoalsMaxRunes)
 	}
-	if len([]rune(strings.TrimSpace(scope))) > projectScopeMaxRunes {
-		return fmt.Errorf("资产范围不能超过 %d 个字符", projectScopeMaxRunes)
-	}
 	return nil
+}
+
+func limitProjectRequestBody(c *gin.Context) {
+	if c == nil || c.Request == nil || c.Request.Body == nil {
+		return
+	}
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, projectRequestMaxBytes)
+}
+
+func projectRequestBodyTooLarge(err error) bool {
+	var maxBytesError *http.MaxBytesError
+	return errors.As(err, &maxBytesError)
 }
 
 func projectGoalsOrDefault(value string) string {
@@ -171,6 +196,19 @@ func (h *BusinessHandler) validateProjectReference(
 		return fmt.Errorf("项目不存在")
 	}
 	return nil
+}
+
+func (h *BusinessHandler) requestAssetHTTPTriage(
+	ctx context.Context,
+	userID string,
+	projectID string,
+) {
+	if h == nil || h.assetIntakeController == nil {
+		return
+	}
+	if err := h.assetIntakeController.RequestAssetHTTPTriage(ctx, userID, projectID); err != nil {
+		log.Printf("request asset HTTP triage failed: project=%s err=%v", projectID, err)
+	}
 }
 
 func (h *BusinessHandler) validateAssetReference(
@@ -200,6 +238,7 @@ func (h *BusinessHandler) CreateProject(c *gin.Context) {
 		unauthorized(c)
 		return
 	}
+	limitProjectRequestBody(c)
 	var request struct {
 		Name        string `json:"name"`
 		Description string `json:"description"`
@@ -207,12 +246,20 @@ func (h *BusinessHandler) CreateProject(c *gin.Context) {
 		Scope       string `json:"scope"`
 		Status      string `json:"status"`
 	}
-	if err := c.ShouldBindJSON(&request); err != nil || strings.TrimSpace(request.Name) == "" {
+	if err := c.ShouldBindJSON(&request); err != nil {
+		if projectRequestBodyTooLarge(err) {
+			badRequest(c, "request_too_large", "请求体不能超过 5 MB")
+			return
+		}
+		badRequest(c, "invalid_project", "项目名称不能为空")
+		return
+	}
+	if strings.TrimSpace(request.Name) == "" {
 		badRequest(c, "invalid_project", "项目名称不能为空")
 		return
 	}
 	goals := projectGoalsOrDefault(request.Goals)
-	if err := validateProjectBrief(goals, request.Scope); err != nil {
+	if err := validateProjectBrief(goals); err != nil {
 		badRequest(c, "invalid_project", err.Error())
 		return
 	}
@@ -241,6 +288,7 @@ func (h *BusinessHandler) CreateProject(c *gin.Context) {
 	if _, err := h.db.SyncProjectScopeAssets(c.Request.Context(), item.ID, user.ID, item.Scope); err != nil {
 		log.Printf("sync project scope assets failed: project=%s err=%v", item.ID, err)
 	}
+	h.requestAssetHTTPTriage(c.Request.Context(), user.ID, item.ID)
 	// 自动生成攻击路径骨架（起点/目标），失败不影响项目创建。
 	if _, err := h.db.SyncProjectGraph(c.Request.Context(), item); err != nil {
 		_ = err
@@ -354,6 +402,7 @@ func (h *BusinessHandler) UpdateProject(c *gin.Context) {
 		unauthorized(c)
 		return
 	}
+	limitProjectRequestBody(c)
 	var request struct {
 		Name        string `json:"name"`
 		Description string `json:"description"`
@@ -361,11 +410,19 @@ func (h *BusinessHandler) UpdateProject(c *gin.Context) {
 		Scope       string `json:"scope"`
 		Status      string `json:"status"`
 	}
-	if err := c.ShouldBindJSON(&request); err != nil || strings.TrimSpace(request.Name) == "" {
+	if err := c.ShouldBindJSON(&request); err != nil {
+		if projectRequestBodyTooLarge(err) {
+			badRequest(c, "request_too_large", "请求体不能超过 5 MB")
+			return
+		}
 		badRequest(c, "invalid_project", "项目名称不能为空")
 		return
 	}
-	if err := validateProjectBrief(request.Goals, request.Scope); err != nil {
+	if strings.TrimSpace(request.Name) == "" {
+		badRequest(c, "invalid_project", "项目名称不能为空")
+		return
+	}
+	if err := validateProjectBrief(request.Goals); err != nil {
 		badRequest(c, "invalid_project", err.Error())
 		return
 	}
@@ -392,6 +449,7 @@ func (h *BusinessHandler) UpdateProject(c *gin.Context) {
 	if _, err := h.db.SyncProjectScopeAssets(c.Request.Context(), item.ID, user.ID, item.Scope); err != nil {
 		log.Printf("sync project scope assets failed: project=%s err=%v", item.ID, err)
 	}
+	h.requestAssetHTTPTriage(c.Request.Context(), user.ID, item.ID)
 	var controlErrors []error
 	if status != "active" {
 		conversations, err := h.db.ListProjectConversations(c.Request.Context(), item.ID, user.ID)
@@ -457,6 +515,11 @@ func (h *BusinessHandler) DeleteProject(c *gin.Context) {
 		return
 	}
 	projectID := strings.TrimSpace(c.Param("id"))
+	screenshotPaths, err := listProjectScreenshotPaths(c.Request.Context(), h.db, projectID, user.ID)
+	if err != nil {
+		internalError(c, "project_screenshot_list_failed", "读取项目截图清单失败，已取消删除")
+		return
+	}
 	conversations, _ := h.db.ListProjectConversations(c.Request.Context(), projectID, user.ID)
 	for _, conversation := range conversations {
 		_, _ = cancelConversationWork(h.manager, h.jobs, conversation.ID, user.ID)
@@ -469,6 +532,8 @@ func (h *BusinessHandler) DeleteProject(c *gin.Context) {
 		_, _ = cancelConversationWork(h.manager, h.jobs, conversation.ID, user.ID)
 	}
 	cleanupConversationStorage(h.storage, conversations)
+	removal := removeAssetScreenshotPaths(h.storage, screenshotPaths, "project:"+projectID)
+	auditProjectScreenshotCleanup(c.Request.Context(), h.db, user, projectID, removal)
 	c.Status(http.StatusNoContent)
 }
 
@@ -711,26 +776,37 @@ func (h *BusinessHandler) CreateAsset(c *gin.Context) {
 		badRequest(c, "invalid_asset", "风险分必须在 0 到 100 之间")
 		return
 	}
-	now := time.Now().UTC()
-	item := database.Asset{
-		ID:          randomID(),
-		ProjectID:   strings.TrimSpace(request.ProjectID),
-		OwnerUserID: user.ID,
-		Name:        truncateRunes(request.Name, 120),
-		Kind:        defaultString(request.Kind, "domain"),
-		Value:       strings.TrimSpace(request.Value),
-		Status:      defaultString(request.Status, "unknown"),
-		Source:      database.AssetSourceManual,
-		Criticality: defaultString(request.Criticality, "medium"),
-		RiskScore:   request.RiskScore,
-		CreatedAt:   now,
-		UpdatedAt:   now,
+	if h.assetIntakeController == nil {
+		internalError(c, "asset_intake_unavailable", "资产写入服务不可用")
+		return
 	}
-	if err := h.db.CreateAsset(c.Request.Context(), item); err != nil {
+	result, err := h.assetIntakeController.IngestProjectAssets(
+		c.Request.Context(),
+		user.ID,
+		strings.TrimSpace(request.ProjectID),
+		[]agentpkg.AssetIntakeInput{{
+			Name:        request.Name,
+			Kind:        defaultString(request.Kind, "domain"),
+			Value:       request.Value,
+			Status:      defaultString(request.Status, "unknown"),
+			Criticality: defaultString(request.Criticality, "medium"),
+			RiskScore:   request.RiskScore,
+			Source:      database.AssetSourceManual,
+		}},
+	)
+	if err != nil {
 		respondAssetMutationError(c, err, "create_asset_failed", "创建资产失败")
 		return
 	}
-	c.JSON(http.StatusCreated, item)
+	if len(result.Assets) > 0 {
+		c.JSON(http.StatusCreated, result.Assets[0])
+		return
+	}
+	if len(result.Existing) > 0 {
+		c.JSON(http.StatusOK, result.Existing[0])
+		return
+	}
+	badRequest(c, "invalid_asset", "资产格式不正确")
 }
 
 func (h *BusinessHandler) ListAssets(c *gin.Context) {
@@ -790,11 +866,22 @@ func (h *BusinessHandler) DeleteAsset(c *gin.Context) {
 		unauthorized(c)
 		return
 	}
+	screenshotPaths, err := listAssetScreenshotPaths(
+		c.Request.Context(),
+		h.db,
+		c.Param("id"),
+		user.ID,
+	)
+	if err != nil {
+		internalError(c, "asset_screenshot_list_failed", "读取资产截图清单失败，已取消删除")
+		return
+	}
 	impact, err := h.db.DeleteAsset(c.Request.Context(), c.Param("id"), user.ID)
 	if err != nil {
 		respondMutationError(c, err, "asset_not_found", "资产不存在", "delete_asset_failed", "删除资产失败")
 		return
 	}
+	removeAssetScreenshotPaths(h.storage, screenshotPaths, "asset:"+c.Param("id"))
 	if h.assetAgentController != nil && impact != nil {
 		h.assetAgentController.StopAssetWorkers(
 			impact.ProjectID,
@@ -860,6 +947,21 @@ func (h *BusinessHandler) UpdateAsset(c *gin.Context) {
 		RiskScore:   request.RiskScore,
 		UpdatedAt:   time.Now().UTC(),
 	}
+	previous, previousErr := h.db.GetAsset(c.Request.Context(), item.ID, user.ID)
+	var movedScreenshotPaths []string
+	var screenshotListErr error
+	if previousErr == nil && previous != nil && previous.ProjectID != item.ProjectID {
+		movedScreenshotPaths, screenshotListErr = listAssetScreenshotPaths(
+			c.Request.Context(),
+			h.db,
+			item.ID,
+			user.ID,
+		)
+		if screenshotListErr != nil {
+			internalError(c, "asset_screenshot_list_failed", "读取资产截图清单失败，已取消更新")
+			return
+		}
+	}
 	if err := h.db.UpdateAsset(c.Request.Context(), item); err != nil {
 		if database.NoRows(err) {
 			respondMutationError(c, err, "asset_not_found", "资产不存在", "update_asset_failed", "更新资产失败")
@@ -868,6 +970,10 @@ func (h *BusinessHandler) UpdateAsset(c *gin.Context) {
 		respondAssetMutationError(c, err, "update_asset_failed", "更新资产失败")
 		return
 	}
+	if len(movedScreenshotPaths) > 0 {
+		removeAssetScreenshotPaths(h.storage, movedScreenshotPaths, "asset:"+item.ID)
+	}
+	h.requestAssetHTTPTriage(c.Request.Context(), user.ID, item.ProjectID)
 	c.Status(http.StatusNoContent)
 }
 
@@ -888,6 +994,20 @@ func (h *BusinessHandler) generatedVulnerabilityTitle(
 		ImpactSummary:     impact,
 		ID:                id,
 	})
+}
+
+func manualVulnerabilityTitle(value, fallback string) string {
+	value = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return ' '
+		}
+		return r
+	}, strings.TrimSpace(value))
+	value = strings.Join(strings.Fields(value), " ")
+	if value == "" {
+		value = strings.TrimSpace(fallback)
+	}
+	return truncateRunes(value, 240)
 }
 
 func (h *BusinessHandler) CreateVulnerability(c *gin.Context) {
@@ -981,12 +1101,15 @@ func (h *BusinessHandler) CreateVulnerability(c *gin.Context) {
 		ProjectID:   strings.TrimSpace(request.ProjectID),
 		AssetID:     strings.TrimSpace(request.AssetID),
 		OwnerUserID: user.ID,
-		Title: truncateRunes(h.generatedVulnerabilityTitle(
-			request.Target,
-			vulnerabilityType,
-			request.TitleImpact,
-			id,
-		), 240),
+		Title: manualVulnerabilityTitle(
+			request.Title,
+			h.generatedVulnerabilityTitle(
+				request.Target,
+				vulnerabilityType,
+				request.TitleImpact,
+				id,
+			),
+		),
 		Severity:          severity,
 		Status:            "open",
 		VulnerabilityType: vulnerabilityType,
@@ -1039,19 +1162,20 @@ func (h *BusinessHandler) CreateVulnerability(c *gin.Context) {
 			return
 		}
 	}
-	if h.vulnerabilityReviewer == nil {
-		respondVulnerabilityReviewFailure(c, &agentpkg.VulnerabilityReviewUnavailableError{
-			Reason: "审核器未配置",
-		})
-		return
-	}
-	if err := h.vulnerabilityReviewer.ReviewVulnerability(c.Request.Context(), item); err != nil {
-		respondVulnerabilityReviewFailure(c, err)
-		return
-	}
 	if err := h.db.CreateVulnerability(c.Request.Context(), item); err != nil {
 		internalError(c, "create_vulnerability_failed", "创建漏洞失败")
 		return
+	}
+	if err := h.db.AddAuditLog(c.Request.Context(), database.AuditLog{
+		UserID:       user.ID,
+		Username:     user.Username,
+		Action:       "vulnerability.manual_create",
+		ResourceType: "vulnerability",
+		ResourceID:   item.ID,
+		Result:       "success",
+		Detail:       "人工创建漏洞",
+	}); err != nil {
+		log.Printf("记录人工漏洞创建审计失败 vulnerability=%s: %v", item.ID, err)
 	}
 	c.JSON(http.StatusCreated, item)
 }
@@ -1254,6 +1378,8 @@ func (h *BusinessHandler) UpdateVulnerability(c *gin.Context) {
 		respondMutationError(c, err, "vulnerability_not_found", "漏洞不存在", "update_vulnerability_failed", "更新漏洞失败")
 		return
 	}
+	requestedTitle := manualVulnerabilityTitle(request.Title, "")
+	titleChanged := requestedTitle != "" && requestedTitle != existing.Title
 	contentChanged := strings.TrimSpace(request.ProjectID) != existing.ProjectID ||
 		strings.TrimSpace(request.AssetID) != existing.AssetID ||
 		strings.TrimSpace(request.VulnerabilityType) != strings.TrimSpace(existing.VulnerabilityType) ||
@@ -1303,12 +1429,15 @@ func (h *BusinessHandler) UpdateVulnerability(c *gin.Context) {
 	if contentChanged {
 		item.ProjectID = strings.TrimSpace(request.ProjectID)
 		item.AssetID = strings.TrimSpace(request.AssetID)
-		item.Title = truncateRunes(h.generatedVulnerabilityTitle(
-			request.Target,
-			vulnerabilityType,
-			request.TitleImpact,
-			existing.ID,
-		), 240)
+		item.Title = manualVulnerabilityTitle(
+			requestedTitle,
+			h.generatedVulnerabilityTitle(
+				request.Target,
+				vulnerabilityType,
+				request.TitleImpact,
+				existing.ID,
+			),
+		)
 		item.VulnerabilityType = vulnerabilityType
 		item.Target = truncateRunes(request.Target, 240)
 		item.Parameter = truncateRunes(request.Parameter, 120)
@@ -1323,6 +1452,8 @@ func (h *BusinessHandler) UpdateVulnerability(c *gin.Context) {
 		item.Impact = strings.TrimSpace(request.Impact)
 		item.Recommendation = strings.TrimSpace(request.Recommendation)
 		item.RetestNotes = vulnerabilityfmt.NormalizeRetestNotes(request.RetestNotes)
+	} else if titleChanged {
+		item.Title = requestedTitle
 	}
 	if state := strings.TrimSpace(request.VerificationState); state != "" {
 		item.VerificationState = state
@@ -1366,21 +1497,21 @@ func (h *BusinessHandler) UpdateVulnerability(c *gin.Context) {
 			return
 		}
 	}
-	if contentChanged {
-		if h.vulnerabilityReviewer == nil {
-			respondVulnerabilityReviewFailure(c, &agentpkg.VulnerabilityReviewUnavailableError{
-				Reason: "审核器未配置",
-			})
-			return
-		}
-		if err := h.vulnerabilityReviewer.ReviewVulnerability(c.Request.Context(), item); err != nil {
-			respondVulnerabilityReviewFailure(c, err)
-			return
-		}
-	}
+	changedFields := vulnerabilityManualChangedFields(*existing, item)
 	if err := h.db.UpdateVulnerability(c.Request.Context(), item); err != nil {
 		respondMutationError(c, err, "vulnerability_not_found", "漏洞不存在", "update_vulnerability_failed", "更新漏洞失败")
 		return
+	}
+	if err := h.db.AddAuditLog(c.Request.Context(), database.AuditLog{
+		UserID:       user.ID,
+		Username:     user.Username,
+		Action:       "vulnerability.manual_update",
+		ResourceType: "vulnerability",
+		ResourceID:   item.ID,
+		Result:       "success",
+		Detail:       "fields=" + strings.Join(changedFields, ","),
+	}); err != nil {
+		log.Printf("记录人工漏洞更新审计失败 vulnerability=%s: %v", item.ID, err)
 	}
 	if _, err := h.db.DeleteUnreferencedVulnerabilityImages(
 		c.Request.Context(),
@@ -1392,6 +1523,35 @@ func (h *BusinessHandler) UpdateVulnerability(c *gin.Context) {
 		log.Printf("清理未引用复现截图失败: vulnerability=%s err=%v", item.ID, err)
 	}
 	c.Status(http.StatusNoContent)
+}
+
+func vulnerabilityManualChangedFields(
+	before database.Vulnerability,
+	after database.Vulnerability,
+) []string {
+	fields := make([]string, 0, 12)
+	appendField := func(name string, changed bool) {
+		if changed {
+			fields = append(fields, name)
+		}
+	}
+	appendField("projectId", before.ProjectID != after.ProjectID)
+	appendField("assetId", before.AssetID != after.AssetID)
+	appendField("title", before.Title != after.Title)
+	appendField("severity", before.Severity != after.Severity)
+	appendField("status", before.Status != after.Status)
+	appendField("vulnerabilityType", before.VulnerabilityType != after.VulnerabilityType)
+	appendField("target", before.Target != after.Target)
+	appendField("reproductionSteps", before.ReproductionSteps != after.ReproductionSteps)
+	appendField("description", before.Description != after.Description)
+	appendField("evidence", before.Evidence != after.Evidence)
+	appendField("impact", before.Impact != after.Impact)
+	appendField("recommendation", before.Recommendation != after.Recommendation)
+	appendField("verificationState", before.VerificationState != after.VerificationState)
+	appendField("confidence", before.Confidence != after.Confidence)
+	appendField("exploitability", before.Exploitability != after.Exploitability)
+	appendField("testTechnique", before.TestTechnique != after.TestTechnique)
+	return fields
 }
 
 func equalStringSlices(left []string, right []string) bool {

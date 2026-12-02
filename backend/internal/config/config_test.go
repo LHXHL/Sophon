@@ -52,6 +52,17 @@ func TestNormalizeAgentMaxHypotheses(t *testing.T) {
 	}
 }
 
+func TestMultiProfileFeatureFlagDefaultAndEnvironmentOverride(t *testing.T) {
+	t.Setenv("SOPHON_MULTI_PROFILE_ENABLED", "")
+	if pickBool("SOPHON_MULTI_PROFILE_ENABLED", nil, false) {
+		t.Fatal("Multi Profile 默认必须关闭")
+	}
+	t.Setenv("SOPHON_MULTI_PROFILE_ENABLED", "true")
+	if !pickBool("SOPHON_MULTI_PROFILE_ENABLED", nil, false) {
+		t.Fatal("环境变量应能启用 Multi Profile")
+	}
+}
+
 func TestZeroAgentLimitsRemainUnlimited(t *testing.T) {
 	t.Setenv("SOPHON_AGENT_MAX_TURN_TOKENS", "")
 	t.Setenv("SOPHON_AGENT_MAX_ITERATIONS", "")
@@ -79,6 +90,15 @@ func TestZeroAgentLimitsRemainUnlimited(t *testing.T) {
 }
 
 func TestNormalizeSubagentBudgets(t *testing.T) {
+	if got := normalizeSubagentMaxConcurrency(0); got != 3 {
+		t.Fatalf("默认子 Agent 并发数错误: %d", got)
+	}
+	if got := normalizeSubagentMaxConcurrency(3); got != 3 {
+		t.Fatalf("子 Agent 并发数配置错误: %d", got)
+	}
+	if got := normalizeSubagentMaxConcurrency(17); got != 16 {
+		t.Fatalf("子 Agent 并发数上限错误: %d", got)
+	}
 	if got := normalizeSubagentMaxToolCalls(0); got != 0 {
 		t.Fatalf("工具调用预算 0 应为不限: %d", got)
 	}

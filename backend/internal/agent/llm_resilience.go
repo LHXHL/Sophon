@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"sophon/internal/redact"
 )
 
 const llmCircuitCooldown = 2 * time.Minute
@@ -39,14 +41,51 @@ func isGlobalLLMError(err error) bool {
 		"没有可用的 llm api key",
 		"no available llm api key",
 		"missing llm api key",
+	} {
+		if strings.Contains(message, marker) {
+			return true
+		}
+	}
+	if !hasLLMModelContext(message) {
+		return false
+	}
+	for _, marker := range []string{
 		"status code: 401",
 		"status code: 402",
 		"status code: 403",
+		"status code: 429",
+		"status code: 500",
+		"status code: 502",
+		"status code: 503",
+		"status code: 504",
+		"gateway timeout",
+		"service unavailable",
+		"temporarily unavailable",
+		"model overloaded",
+		"overloaded",
 		"payment required",
 		"not_enough_balance",
 		"insufficient_quota",
 		"invalid api key",
 		"authentication failed",
+	} {
+		if strings.Contains(message, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasLLMModelContext(message string) bool {
+	for _, marker := range []string{
+		"llm",
+		"chatmodel",
+		"noderunerror",
+		"model gateway",
+		"model overloaded",
+		"模型网关",
+		"模型服务",
+		"planner 第",
 	} {
 		if strings.Contains(message, marker) {
 			return true
@@ -74,10 +113,17 @@ func (s *Service) observeLLMError(err error) error {
 		return err
 	}
 	reason := redactLLMErrorReason(err)
+	var existing *llmGloballyUnavailableError
+	if errors.As(err, &existing) {
+		reason = strings.TrimSpace(existing.Error())
+	}
 	s.llmCircuitMu.Lock()
 	s.llmCircuitUntil = time.Now().Add(llmCircuitCooldown)
 	s.llmCircuitReason = reason
 	s.llmCircuitMu.Unlock()
+	if existing != nil {
+		return err
+	}
 	return &llmGloballyUnavailableError{Reason: reason}
 }
 
@@ -95,12 +141,61 @@ func (s *Service) resetLLMCircuit() {
 	s.markLLMHealthy()
 }
 
+// ConfirmLLMKeyHealthy 将设置页已实测成功的 Key 同步给 Agent 运行态，
+// 同时关闭因上一轮上游故障打开的全局熔断。
+func (s *Service) ConfirmLLMKeyHealthy(key string) {
+	if s == nil {
+		return
+	}
+	s.markLLMHealthy()
+	s.mu.RLock()
+	pool := s.llmKeys
+	s.mu.RUnlock()
+	if pool != nil {
+		pool.confirmHealthy(key)
+	}
+}
+
 func (s *Service) streamErrorRetryable(err error) bool {
 	if isGlobalLLMError(err) {
 		_ = s.observeLLMError(err)
 		return false
 	}
 	return streamErrorRetryable(err)
+}
+
+// IsLLMStreamError 判断错误是否来自流式响应传输中断。
+func IsLLMStreamError(err error) bool {
+	if err == nil {
+		return false
+	}
+	message := strings.ToLower(err.Error())
+	for _, marker := range []string{
+		"failed to receive stream chunk",
+		"failed to stream tool call",
+		"unexpected end of json input",
+		"unexpected eof",
+		"while reading body",
+	} {
+		if strings.Contains(message, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func isRecoverableOrchestrationModelError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if isGlobalLLMError(err) {
+		return true
+	}
+	if !streamErrorRetryable(err) {
+		return false
+	}
+	return IsLLMStreamError(err) ||
+		hasLLMModelContext(strings.ToLower(err.Error()))
 }
 
 func redactLLMErrorReason(err error) string {
@@ -114,5 +209,6 @@ func redactLLMErrorReason(err error) string {
 	} {
 		message = strings.ReplaceAll(message, suffix, "")
 	}
+	message = redact.Text(message)
 	return fmt.Sprintf("模型服务不可用，已暂停编排：%s", truncateProjectText(message, 800))
 }

@@ -143,6 +143,20 @@ interface AssetOverview extends Asset {
   updatedAt: string
 }
 
+interface AssetHTTPProfile {
+  assetId: string
+  finalUrl: string
+  statusCode: number
+  title: string
+  bodyLength: number
+  server: string
+  probeState: string
+  fingerprint: string
+  duplicateOfAssetId: string
+  priorityScore: number
+  priorityReason: string
+}
+
 interface Conversation {
   id: string
   title: string
@@ -363,6 +377,7 @@ const evidenceGapFilter = reactive({
 })
 const assets = ref<Asset[]>([])
 const assetOverviewItems = ref<AssetOverview[]>([])
+const assetHTTPProfiles = ref<AssetHTTPProfile[]>([])
 const assetOverviewTotal = ref(0)
 const assetOverviewPage = ref(1)
 const assetOverviewPageSize = ref(20)
@@ -588,6 +603,25 @@ async function loadMissionBoards() {
   await loadCoverage()
 }
 
+async function loadAllAssetHTTPProfiles() {
+  const items: AssetHTTPProfile[] = []
+  let offset = 0
+  while (true) {
+    const response = await apiGet<PageResponse<AssetHTTPProfile>>(
+      `/projects/${projectId}/asset-http-profiles?limit=500&offset=${offset}`,
+    )
+    items.push(...(response.items ?? []))
+    if (!response.hasMore) {
+      return items
+    }
+    const nextOffset = Number(response.nextOffset ?? offset + (response.items?.length ?? 0))
+    if (!Number.isFinite(nextOffset) || nextOffset <= offset) {
+      throw new Error('HTTP Profile 分页游标无效')
+    }
+    offset = nextOffset
+  }
+}
+
 async function loadAssetOverview() {
   if (!projectId) {
     return
@@ -612,9 +646,16 @@ async function loadAssetOverview() {
     )
     assetOverviewItems.value = response.items ?? []
     assetOverviewTotal.value = response.total ?? 0
-  } catch {
+  } catch (err) {
     assetOverviewItems.value = []
     assetOverviewTotal.value = 0
+    error.value = err instanceof Error ? err.message : '读取资产总览失败'
+  }
+  try {
+    assetHTTPProfiles.value = await loadAllAssetHTTPProfiles()
+  } catch (err) {
+    assetHTTPProfiles.value = []
+    error.value = err instanceof Error ? err.message : '读取 HTTP 探测结果失败'
   }
 }
 
@@ -646,6 +687,10 @@ async function reopenAssetWork(item: AssetOverview) {
 
 function canStopAssetWork(item: AssetOverview) {
   return ['queued', 'active', 'testing', 'needs_followup', 'reopened'].includes(item.workState)
+}
+
+function assetWorkStateLabel(value: string) {
+  return value === 'derived' ? t('project.assetWorkDerived') : value
 }
 
 async function stopAssetWork(item: AssetOverview) {
@@ -689,6 +734,39 @@ function assetSecondaryLabel(asset: AssetOverview) {
   const value = asset.value?.trim() ?? ''
   const primary = assetPrimaryLabel(asset)
   return value && value !== primary ? value : ''
+}
+
+function assetHTTPProfile(asset: AssetOverview) {
+  return assetHTTPProfiles.value.find((item) => item.assetId === asset.id)
+}
+
+function assetHTTPGroupCount(asset: AssetOverview) {
+  const profile = assetHTTPProfile(asset)
+  const fingerprint = profile?.fingerprint?.trim()
+  if (!fingerprint) {
+    return 1
+  }
+  return Math.max(
+    1,
+    assetHTTPProfiles.value.filter((item) => item.fingerprint === fingerprint).length,
+  )
+}
+
+function assetHTTPState(asset: AssetOverview) {
+  const profile = assetHTTPProfile(asset)
+  if (!profile) {
+    return t('project.assetHTTPPending')
+  }
+  if (profile.duplicateOfAssetId) {
+    return t('project.assetHTTPDuplicate')
+  }
+  if (profile.probeState === 'pending' || profile.probeState === 'stale') {
+    return t('project.assetHTTPPending')
+  }
+  if (profile.probeState === 'triage_failed') {
+    return t('project.assetHTTPFailed')
+  }
+  return profile.statusCode ? `HTTP ${profile.statusCode}` : t('project.assetHTTPReady')
 }
 
 async function loadIntentPage() {
@@ -2542,6 +2620,10 @@ onUnmounted(() => {
           <tr>
             <th>{{ t('project.assetName') }}</th>
             <th>{{ t('vulnerability.type') }}</th>
+            <th>{{ t('project.assetHTTP') }}</th>
+            <th>{{ t('project.assetHTTPTitle') }}</th>
+            <th>{{ t('project.assetHTTPLength') }}</th>
+            <th>{{ t('project.assetHTTPEntries') }}</th>
             <th>{{ t('asset.source') }}</th>
             <th>{{ t('project.assetAuthorization') }}</th>
             <th>{{ t('project.assetWorkState') }}</th>
@@ -2560,9 +2642,13 @@ onUnmounted(() => {
               </small>
             </td>
             <td>{{ asset.kind }}</td>
+            <td>{{ assetHTTPState(asset) }}</td>
+            <td class="wrap-cell">{{ assetHTTPProfile(asset)?.title || '-' }}</td>
+            <td>{{ assetHTTPProfile(asset)?.bodyLength ?? '-' }}</td>
+            <td>{{ assetHTTPGroupCount(asset) }}</td>
             <td>{{ asset.source || '-' }}</td>
             <td>{{ asset.authorizationState }}</td>
-            <td>{{ asset.workState }}</td>
+            <td>{{ assetWorkStateLabel(asset.workState) }}</td>
             <td>
               {{ asset.coverageStatus || '-' }}
               <small v-if="asset.testsTotal">{{ asset.testsCovered }}/{{ asset.testsTotal }}</small>
@@ -2591,7 +2677,7 @@ onUnmounted(() => {
             </td>
           </tr>
           <tr v-if="!assetOverviewItems.length">
-            <td class="empty-cell" colspan="9">{{ t('project.assetEmpty') }}</td>
+            <td class="empty-cell" colspan="13">{{ t('project.assetEmpty') }}</td>
           </tr>
         </tbody>
         </table>

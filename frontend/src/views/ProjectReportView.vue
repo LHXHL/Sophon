@@ -40,7 +40,7 @@ async function loadReport() {
   }
 }
 
-async function download(format: 'md' | 'csv' | 'vulnerabilities' | 'pdf' | 'package') {
+async function download(format: 'md' | 'csv' | 'vulnerabilities' | 'pdf' | 'docx' | 'package') {
   exporting.value = true
   error.value = ''
   notice.value = ''
@@ -126,6 +126,10 @@ onMounted(loadReport)
         <button class="button compact" type="button" :disabled="exporting" @click="download('pdf')">
           PDF
           {{ t('report.exportPdf') }}
+        </button>
+        <button class="button compact" type="button" :disabled="exporting" @click="download('docx')">
+          DOCX
+          {{ t('report.exportWord') }}
         </button>
         <button class="button compact primary" type="button" :disabled="exporting" @click="download('package')">
           ZIP

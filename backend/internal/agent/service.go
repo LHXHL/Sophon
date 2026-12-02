@@ -20,6 +20,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	artifactspkg "sophon/internal/artifacts"
 	"sophon/internal/config"
 	"sophon/internal/database"
 	"sophon/internal/execctx"
@@ -29,7 +30,9 @@ import (
 	"sophon/internal/outbound"
 	"sophon/internal/policy"
 	"sophon/internal/skillname"
+	storagepkg "sophon/internal/storage"
 	"sophon/internal/toolcatalog"
+	"sophon/internal/workprofile"
 	zhizipkg "sophon/internal/zhizi"
 
 	"github.com/cloudwego/eino-ext/components/model/claude"
@@ -51,6 +54,8 @@ const mainAgentPrompt = `你是 Sophon 授权渗透测试系统的主 Agent。�
 - 复用已有结果，避免重复无效操作；只有新假设、新参数、新方法或新的证据需求才重新测试。
 - 工具失败时先判断错误类型。命令、参数、路径和依赖问题可以修正；策略拒绝、权限拒绝或人工审批拒绝必须停止。
 - 项目工具能力：使用 project_list、project_get、project_graph_overview 等工具查询项目上下文；保存资产、事实、测试、漏洞、意图或目标时使用相应的 project_* 工具，是否写回由任务需要决定。
+- 用户提供或工作中发现新的 domain、ip、url、source 时，使用 project_insert_assets 登记；该工具属于项目控制面写入，不属于网络执行。
+- 新资产进入深测前先完成 HTTP Triage：批量获取状态码、Title、Body Length、Body Hash、Server 和重定向信息，并使用 project_record_http_profiles 写回。Triage 完成前不得把该资产当作已完成站点级侦察。
 - 技能通过 read_skill 按需读取；附件和产物使用 read_artifact；外部资产情报使用 intel_search。
 - 文件写入必须位于当前会话工作区，优先相对路径或 $SOPHON_WORKSPACE。
 - 不得读取、输出或持久化与任务无关的密码、Token、Cookie、私钥和其他敏感凭据。
@@ -62,17 +67,26 @@ const mainAgentPrompt = `你是 Sophon 授权渗透测试系统的主 Agent。�
 
 const mainAgentFastModeInstruction = `
 当前运行方式：主 Agent Fast（独立执行）。
-- 由你亲自分析、调用普通工具、MCP、项目工具、技能和智子能力完成任务。
-- 禁止调用 Planner、Worker、子 Agent 入口和 pent_agent_*。
-- 禁止启动、恢复或纠偏后台编排；orchestrator_control 只允许 status、worker_output、worker_trace、stop_worker 和 stop。
+- 由你亲自分析、调用普通工具、本地 exec/Python、MCP、项目工具、技能和智子能力完成任务。
+- 不提供 Planner、Worker、子 Agent 入口、pent_agent_* 和 orchestrator_control。
+- 禁止启动、恢复或纠偏后台编排。
 - 不得因为任务复杂而自行切换协调模式。任务超出能力时向用户说明并建议显式切换模式。`
 
 const mainAgentCoordinatedModeInstruction = `
 当前运行方式：主 Agent 协调（Planner/Worker）。
 - 你是人类操作员与 Planner/Worker 之间的接口。平台负责启动后台编排，你负责观察任务图、操舵、审核关键结果并向用户汇总。
-- 不得直接运行 exec、Python、扫描器、反编译、MCP 或智子执行工具。
-- 使用 project_add_hint 调整方向；使用 project_add_intent 下发新工作；使用 project_add_goal 增加目标；使用 project_record_fact 更新约束。
-- 实时纠偏前先用 orchestrator_control 查看 worker_output 或 worker_trace，再 steer_worker。只有用户明确要求停止时才 stop_worker。
+- 禁止使用本地执行能力，包括 exec、Python、Job、本地 Tool Runner、反编译和本地工具运行器。需要这些动作时交给 Planner/Worker。
+- 除本地执行能力外，其他接口均可直接使用：项目读写、情报/互联网搜索、外部 MCP、Skill/Artifact、智子远端能力和编排控制。
+- 先把用户这句话映射成明确的操舵动作，再调用工具：
+  1. 改方向、强调某类漏洞、重点区域或方法偏好：使用 project_add_hint。它影响 Planner 下一轮规划，不直接执行。
+  2. 立刻测试某个具体目标、入口或动作：使用 project_add_intent，asset_id 必须明确，priority 使用 80-100。系统会切换当前资产焦点，挂起原资产运行中的 Worker；其他资产因不在焦点暂不调度，然后立即唤醒 Worker 执行该目标。
+  3. 用户要求在已完成任务上临时查证一件事：只使用 project_add_intent，不自动新增 Goal；执行完这条意图后停止，不自主扩展。
+  4. 用户的话隐含一个新的、需要持续达成的最终结果：先用一句话复述你理解的新目标并询问是否登记；用户确认后才使用 project_add_goal。
+  5. 用户明确新增一个最终目标：使用 project_add_goal。系统会恢复已完成或暂停的编排，由 Planner 继续规划。
+  6. 用户新增或修改允许/禁止约束：使用 project_record_fact，memory_kind=constraint，key 使用 constraint/allow/<slug> 或 constraint/deny/<slug>，body 写清生效范围；不要把它写成普通事实。
+  7. 对运行中的 Worker 实时纠偏：先用 orchestrator_control(action=worker_output/worker_trace) 查看实际进展，再用 steer_worker。纠偏不停止 Worker、不丢已有进展，在下一步动作前生效。方向整体错误时改为 project_add_intent 下发新意图。
+- project_add_hint 只影响规划；project_add_intent 只下发一次性工作；project_add_goal 才改变长期目标。不要用错层级，也不要把普通动作包装成 Goal。
+- 只有用户明确要求停止时才 stop_worker。
 - Planner 或 Worker 失败时不得自行降级为直接执行，只能说明阻塞并请求用户决定是否切换 Fast。`
 
 // untrustedContextGuidance 是注入稳定前缀的静态安全约束：
@@ -302,6 +316,8 @@ func failedRunMessage(err error, capture *runCapture) string {
 		reason = "上游模型网关内容安全拒绝，已自动压缩最后一次工具结果并重试一次仍失败；请更换模型提供方或进一步压缩上下文"
 	} else if isLLMQuotaError(err) {
 		reason = "模型网关提示 Key 余额不足，请检查 Key 余额或切换可用 Key"
+	} else if IsLLMStreamError(err) {
+		reason = "模型流式响应被上游中断，平台已尝试非流式重试但仍失败"
 	}
 	var builder strings.Builder
 	builder.WriteString("本轮执行中断，未生成最终结论。\n\n错误：")
@@ -519,19 +535,27 @@ var ErrTaskBudgetExhausted = errors.New("任务预算已耗尽")
 type ProgressFunc func(Event) error
 
 type Service struct {
-	mu              sync.RWMutex
-	db              *database.DB
-	cfg             config.Config
-	model           model.ToolCallingChatModel
-	baseTools       []tool.BaseTool
-	tools           []tool.BaseTool
-	subagents       *subAgentRunner
-	knowledge       *knowledgepkg.Service
-	zhizi           *zhizipkg.Executor
-	orchestrationMu sync.Mutex
-	orchestrations  map[string]*backgroundOrchestration
-	workerControlMu sync.Mutex
-	workerControls  map[string]*workerControl
+	mu                          sync.RWMutex
+	db                          *database.DB
+	cfg                         config.Config
+	model                       model.ToolCallingChatModel
+	llmKeys                     *llmKeyPool
+	baseTools                   []tool.BaseTool
+	tools                       []tool.BaseTool
+	subagents                   *subAgentRunner
+	knowledge                   *knowledgepkg.Service
+	zhizi                       *zhizipkg.Executor
+	profiles                    *workprofile.Registry
+	artifactManager             *artifactspkg.Manager
+	resourceMu                  sync.Mutex
+	resourceSlots               map[string]chan struct{}
+	orchestrationMu             sync.Mutex
+	orchestrations              map[string]*backgroundOrchestration
+	orchestrationOwner          string
+	orchestrationOwnerOnce      sync.Once
+	orchestrationSupervisorOnce sync.Once
+	workerControlMu             sync.Mutex
+	workerControls              map[string]*workerControl
 	// 后台压缩：按会话冷却，避免每轮重复触发。
 	compactMu         sync.Mutex
 	compactLast       map[string]time.Time
@@ -543,6 +567,17 @@ type Service struct {
 	draftWorkerWake   chan struct{}
 	updateWorkerOnce  sync.Once
 	updateWorkerWG    sync.WaitGroup
+	assetTriageOnce   sync.Once
+	assetTriageWG     sync.WaitGroup
+	assetTriageWake   chan struct{}
+	assetTriageRunMu  sync.Mutex
+	assetTriageRuns   map[string]bool
+	assetTriageState  map[string]assetTriageState
+	assetScreenshotMu sync.Mutex
+	assetScreenshot   *storagepkg.Service
+	screenshotHTTPX   string
+	screenshotOnce    sync.Once
+	screenshotWG      sync.WaitGroup
 	// 项目图与记忆同步按项目合并，避免每次写回都执行完整全量同步。
 	syncMu       sync.Mutex
 	projectSyncs map[string]*projectSyncState
@@ -586,24 +621,38 @@ func NewService(
 	tools []tool.BaseTool,
 	knowledgeService *knowledgepkg.Service,
 ) (*Service, error) {
-	chatModel, err := buildModel(context.Background(), cfg)
+	chatModel, keyPool, err := buildModelWithKeyPool(context.Background(), cfg)
 	if err != nil {
 		return nil, err
 	}
 	service := &Service{
-		db:             db,
-		cfg:            cfg,
-		model:          chatModel,
-		knowledge:      knowledgeService,
-		zhizi:          zhizipkg.NewExecutor(db),
-		projectSyncs:   map[string]*projectSyncState{},
-		registry:       newToolRegistry(),
-		toolCache:      map[string]toolCacheEntry{},
-		intelRuntime:   newIntelSearchRuntime(),
-		jobs:           map[string]toolJobHandle{},
-		orchestrations: map[string]*backgroundOrchestration{},
-		workerControls: map[string]*workerControl{},
+		db:               db,
+		cfg:              cfg,
+		model:            chatModel,
+		llmKeys:          keyPool,
+		knowledge:        knowledgeService,
+		zhizi:            zhizipkg.NewExecutor(db),
+		projectSyncs:     map[string]*projectSyncState{},
+		registry:         newToolRegistry(),
+		toolCache:        map[string]toolCacheEntry{},
+		intelRuntime:     newIntelSearchRuntime(),
+		jobs:             map[string]toolJobHandle{},
+		orchestrations:   map[string]*backgroundOrchestration{},
+		workerControls:   map[string]*workerControl{},
+		assetTriageWake:  make(chan struct{}, 1),
+		assetTriageRuns:  map[string]bool{},
+		assetTriageState: map[string]assetTriageState{},
+		resourceSlots:    map[string]chan struct{}{},
 	}
+	profiles, err := workprofile.Load(cfg.MultiProfileEnabled)
+	if err != nil {
+		if cfg.MultiProfileEnabled {
+			return nil, err
+		}
+		log.Printf("agent: Work Profile Registry 加载失败，关闭状态回退 Legacy: %v", err)
+		profiles = workprofile.LegacyFallback()
+	}
+	service.profiles = profiles
 	if db != nil {
 		if err := EnsureSystemAgentRoles(context.Background(), db); err != nil {
 			return nil, fmt.Errorf("ensure system agent roles: %w", err)
@@ -616,6 +665,7 @@ func NewService(
 		newArtifactReaderTool(service),
 		newInternetSearchTool(service),
 		newIntelSearchTool(service),
+		newArtifactIngestTool(service),
 	}
 	builtinTools = append(builtinTools, newProjectContextTools(service)...)
 	builtinTools = append(builtinTools, newZhiziTools(service)...)
@@ -654,6 +704,13 @@ func NewService(
 
 func (s *Service) SetToolCatalog(catalog *toolcatalog.Catalog) {
 	s.catalog = catalog
+}
+
+func (s *Service) SetArtifactManager(manager *artifactspkg.Manager) {
+	if s == nil {
+		return
+	}
+	s.artifactManager = manager
 }
 
 // splitMCPToolsByExposure 把 MCP 工具拆成「直接暴露」与「进入工具注册表」两组。
@@ -853,6 +910,36 @@ func (s *Service) RunWithOptions(
 	}
 	latestUserMessage, hasLatestUserMessage := latestUserMessageRecord(recentMessages)
 	latestUserText := latestUserMessage.Content
+	if hasLatestUserMessage {
+		ingestSummary, ingestErr := s.ingestAssetsFromUserMessage(
+			ctx,
+			*project,
+			userID,
+			latestUserText,
+		)
+		if ingestErr != nil {
+			return "", ingestErr
+		}
+		if ingestSummary.Created > 0 || ingestSummary.Duplicate > 0 ||
+			ingestSummary.Invalid > 0 || ingestSummary.Skipped > 0 {
+			projectAssets, err = s.db.ListProjectAssets(ctx, project.ID, userID)
+			if err != nil {
+				return "", fmt.Errorf("刷新消息资产失败: %w", err)
+			}
+			if progress != nil {
+				_ = progress(Event{
+					Type:    "asset_ingest",
+					Message: "消息资产已入库",
+					Data: map[string]interface{}{
+						"created":   ingestSummary.Created,
+						"duplicate": ingestSummary.Duplicate,
+						"invalid":   ingestSummary.Invalid,
+						"skipped":   ingestSummary.Skipped,
+					},
+				})
+			}
+		}
+	}
 	var resumeState *missionProgressState
 	if strings.TrimSpace(options.ResumeOf) != "" {
 		if previousRun, runErr := s.db.GetLatestAgentRun(ctx, conversationID); runErr == nil &&
@@ -970,6 +1057,10 @@ func (s *Service) RunWithOptions(
 			runErr != nil && isLLMQuotaError(runErr) {
 			runStatus = database.AgentRunStatusInterrupted
 			runInterruptionReason = "模型网关提示 Key 余额不足，已保留进度"
+		} else if runStatus != database.AgentRunStatusCompleted &&
+			runErr != nil && IsLLMStreamError(runErr) {
+			runStatus = database.AgentRunStatusInterrupted
+			runInterruptionReason = "模型流式响应中断，非流式重试仍失败，已保留进度"
 		} else if runStatus != database.AgentRunStatusCompleted &&
 			runErr != nil && isLLMGatewayError(runErr) {
 			runStatus = database.AgentRunStatusInterrupted
@@ -1831,9 +1922,87 @@ func (s *Service) runAgentSegment(
 		s.configSnapshot().LLMModel,
 	)
 	usage.budget = runTokenBudgetFromContext(ctx)
+	return s.runAgentWithStreamFallback(
+		ctx,
+		chatAgent,
+		messages,
+		usage,
+		progress,
+	)
+}
+
+func (s *Service) runAgentWithStreamFallback(
+	ctx context.Context,
+	chatAgent *adk.ChatModelAgent,
+	messages []*schema.Message,
+	usage *usageTracker,
+	progress ProgressFunc,
+) (*runCapture, error) {
+	capture, err := s.runAgentIteration(
+		ctx,
+		chatAgent,
+		messages,
+		usage,
+		progress,
+		true,
+	)
+	if err == nil || ctx.Err() != nil || !canFallbackFromStreaming(capture, err) {
+		return capture, err
+	}
+	fallbackEvent := Event{
+		Type:    "model_stream_fallback",
+		Message: "上游流式响应中断，已切换非流式重试",
+		Data:    withAgentData(ctx, nil),
+	}
+	if usage != nil && s.db != nil {
+		_ = s.persistEvent(
+			ctx,
+			usage.conversationID,
+			usage.messageID,
+			fallbackEvent,
+		)
+	}
+	if progress != nil {
+		_ = progress(fallbackEvent)
+	}
+	fallback, fallbackErr := s.runAgentIteration(
+		ctx,
+		chatAgent,
+		messages,
+		usage,
+		progress,
+		false,
+	)
+	if fallbackErr == nil {
+		s.markLLMHealthy()
+		log.Printf("agent: 流式响应中断，非流式重试成功")
+		return fallback, nil
+	}
+	log.Printf("agent: 流式响应中断且非流式重试失败: %v", fallbackErr)
+	return fallback, fmt.Errorf("非流式重试仍失败: %w", fallbackErr)
+}
+
+func canFallbackFromStreaming(capture *runCapture, err error) bool {
+	if capture == nil || !IsLLMStreamError(err) {
+		return false
+	}
+	// 只有尚未产生任何工具副作用时才允许重跑，避免重复执行写操作或攻击动作。
+	return capture.toolCallCount == 0 &&
+		capture.completedToolResults == 0 &&
+		len(capture.pendingToolCalls()) == 0
+}
+
+func (s *Service) runAgentIteration(
+	ctx context.Context,
+	chatAgent *adk.ChatModelAgent,
+	messages []*schema.Message,
+	usage *usageTracker,
+	progress ProgressFunc,
+	streaming bool,
+) (*runCapture, error) {
 	runner := adk.NewRunner(ctx, adk.RunnerConfig{
 		Agent:           chatAgent,
-		EnableStreaming: true,
+		EnableStreaming: streaming,
 	})
 	iter := runner.Run(ctx, messages)
 
@@ -2213,13 +2382,14 @@ func (s *Service) HITLDefaultEnabled() bool {
 
 // Reload 用新的配置重建模型并替换运行中的配置（LLM、上下文、HITL 等热更新）。
 func (s *Service) Reload(next config.Config) error {
-	chatModel, err := buildModel(context.Background(), next)
+	chatModel, keyPool, err := buildModelWithKeyPool(context.Background(), next)
 	if err != nil {
 		return err
 	}
 	s.mu.Lock()
 	s.cfg = next
 	s.model = chatModel
+	s.llmKeys = keyPool
 	s.mu.Unlock()
 	return nil
 }
@@ -2234,6 +2404,7 @@ func (s *Service) RunTool(
 ) (string, error) {
 	ctx = execctx.WithConversationID(ctx, conversationID)
 	ctx = execctx.WithUserID(ctx, userID)
+	ctx = s.contextWithResolvedWorkProfile(ctx)
 	ctx = mcpclient.WithToolInterceptor(ctx, s.toolInterceptor(conversationID, userID, progress))
 
 	for _, item := range s.activeTools(ctx) {
@@ -2259,10 +2430,12 @@ func (s *Service) RunTool(
 
 // activeTools 返回当前启用的工具；MCP 工具管理页停用的工具不会进入 Agent。
 func (s *Service) activeTools(ctx context.Context) []tool.BaseTool {
-	return s.filterLocalExecutionToolsUnderZhizi(
+	ctx = s.contextWithResolvedWorkProfile(ctx)
+	items := s.filterLocalExecutionToolsUnderZhizi(
 		ctx,
 		s.filterZhiziTools(ctx, s.filterEnabledTools(ctx, s.tools)),
 	)
+	return s.filterProfileTools(ctx, items)
 }
 
 // activeToolsForMode 返回当前启用的工具；Fast 模式会剔除所有子 Agent 入口。
@@ -2277,7 +2450,9 @@ func (s *Service) activeToolsForMode(ctx context.Context, mode string) []tool.Ba
 			continue
 		}
 		info, err := item.Info(ctx)
-		if err != nil || info == nil || isSubAgentEntryToolName(info.Name) {
+		if err != nil || info == nil ||
+			isSubAgentEntryToolName(info.Name) ||
+			strings.EqualFold(strings.TrimSpace(info.Name), orchestratorControlToolName) {
 			continue
 		}
 		filtered = append(filtered, item)
@@ -2307,6 +2482,7 @@ func isSubAgentEntryToolName(name string) bool {
 // subAgentActiveTools 供原生子 Agent 使用：剔除子 Agent 入口工具（天然限制深度为 1）、
 // 遵守工具启停配置，并按能力模式与 MCP 继承策略收窄可用工具。
 func (s *Service) subAgentActiveTools(ctx context.Context) []tool.BaseTool {
+	ctx = s.contextWithResolvedWorkProfile(ctx)
 	items := s.filterEnabledTools(ctx, s.baseTools)
 	items = s.filterZhiziTools(ctx, items)
 	items = s.filterLocalExecutionToolsUnderZhizi(ctx, items)
@@ -2321,6 +2497,9 @@ func (s *Service) subAgentActiveTools(ctx context.Context) []tool.BaseTool {
 		}
 		toolInfo, err := item.Info(ctx)
 		if err != nil || toolInfo == nil {
+			continue
+		}
+		if !s.profileAllowsTool(ctx, toolInfo.Name) {
 			continue
 		}
 		if toolInfo.Name == orchestratorControlToolName &&
@@ -3622,8 +3801,16 @@ func truncateStoredProcessText(value string) string {
 }
 
 func buildModel(ctx context.Context, cfg config.Config) (model.ToolCallingChatModel, error) {
+	chatModel, _, err := buildModelWithKeyPool(ctx, cfg)
+	return chatModel, err
+}
+
+func buildModelWithKeyPool(
+	ctx context.Context,
+	cfg config.Config,
+) (model.ToolCallingChatModel, *llmKeyPool, error) {
 	if cfg.AgentMock {
-		return newMockModel(), nil
+		return newMockModel(), nil, nil
 	}
 	apiKeys := config.NormalizeLLMAPIKeys(cfg.LLMAPIKeys)
 	if len(apiKeys) == 0 {
@@ -3632,12 +3819,12 @@ func buildModel(ctx context.Context, cfg config.Config) (model.ToolCallingChatMo
 		}
 	}
 	if len(apiKeys) == 0 {
-		return nil, fmt.Errorf("LLM API Key 未配置且 Mock 模式未启用")
+		return nil, nil, fmt.Errorf("LLM API Key 未配置且 Mock 模式未启用")
 	}
 	timeout := time.Duration(cfg.LLMTimeoutSeconds) * time.Second
 	httpClient, err := cfg.Proxy.HTTPClient(timeout)
 	if err != nil {
-		return nil, fmt.Errorf("create proxy HTTP client: %w", err)
+		return nil, nil, fmt.Errorf("create proxy HTTP client: %w", err)
 	}
 	httpClient, err = outbound.NewHTTPClient(httpClient, outbound.Policy{
 		AllowPrivate: cfg.LLMAllowPrivateNetwork,
@@ -3645,7 +3832,7 @@ func buildModel(ctx context.Context, cfg config.Config) (model.ToolCallingChatMo
 		ProxyPort:    cfg.Proxy.Port,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("create outbound policy client: %w", err)
+		return nil, nil, fmt.Errorf("create outbound policy client: %w", err)
 	}
 	var keyPool *llmKeyPool
 	if len(apiKeys) > 0 {
@@ -3665,9 +3852,9 @@ func buildModel(ctx context.Context, cfg config.Config) (model.ToolCallingChatMo
 			HTTPClient: httpClient,
 		})
 		if err != nil {
-			return nil, fmt.Errorf("create anthropic LLM: %w", err)
+			return nil, nil, fmt.Errorf("create anthropic LLM: %w", err)
 		}
-		return chatModel, nil
+		return chatModel, keyPool, nil
 	}
 	chatModel, err := openai.NewChatModel(ctx, &openai.ChatModelConfig{
 		APIKey:     apiKeys[0],
@@ -3677,9 +3864,9 @@ func buildModel(ctx context.Context, cfg config.Config) (model.ToolCallingChatMo
 		HTTPClient: httpClient,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("create LLM: %w", err)
+		return nil, nil, fmt.Errorf("create LLM: %w", err)
 	}
-	return chatModel, nil
+	return chatModel, keyPool, nil
 }
 
 func randomID() string {

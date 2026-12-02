@@ -1124,13 +1124,14 @@ const mainAgentLaneOptions = computed<AgentLane[]>(() =>
   chat.conversations
     .filter(
       (conversation) =>
-        Boolean(conversation.executionLane) &&
-        conversation.projectId === chat.selectedProjectId,
+        conversation.projectId === chat.selectedProjectId &&
+        (conversation.id === chat.currentConversationId ||
+          Boolean(conversation.executionLane)),
     )
     .sort(
       (left, right) =>
-        (left.executionLane === 'coordinated' ? 0 : 1) -
-        (right.executionLane === 'coordinated' ? 0 : 1),
+        (left.executionLane === 'fast' ? 1 : 0) -
+        (right.executionLane === 'fast' ? 1 : 0),
     )
     .map((conversation) => {
       const session = chat.agentSessions
@@ -1239,7 +1240,7 @@ const activeMainAgentLaneKey = computed(() => {
   const conversation = chat.conversations.find(
     (item) => item.id === chat.currentConversationId,
   )
-  return conversation?.executionLane ? `main-lane:${conversation.id}` : ''
+  return conversation ? `main-lane:${conversation.id}` : ''
 })
 const selectedAgentLane = computed(
   () =>

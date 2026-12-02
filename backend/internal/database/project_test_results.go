@@ -2,22 +2,34 @@ package database
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/json"
 	"fmt"
+	"net/url"
 	"strings"
 	"time"
+)
+
+const (
+	ProjectExecutionScopeWebAsset = "web_asset"
+	ProjectExecutionScopeArtifact = "artifact"
+	ProjectExecutionScopeProject  = "project"
 )
 
 type ProjectTestResult struct {
 	ID                   string    `json:"id"`
 	ProjectID            string    `json:"projectId"`
 	AssetID              string    `json:"assetId"`
+	ExecutionScope       string    `json:"executionScope,omitempty"`
+	ScopeKey             string    `json:"scopeKey,omitempty"`
 	Dimension            string    `json:"dimension"`
 	Technique            string    `json:"technique"`
 	Status               string    `json:"status"`
 	ExecutionState       string    `json:"executionState"`
 	OutcomeState         string    `json:"outcomeState"`
 	StateReason          string    `json:"stateReason"`
+	FailureCategory      string    `json:"failureCategory,omitempty"`
 	Result               string    `json:"result"`
 	Evidence             string    `json:"evidence"`
 	EvidenceRefs         []string  `json:"evidenceRefs"`
@@ -26,8 +38,19 @@ type ProjectTestResult struct {
 	IntentID             string    `json:"intentId"`
 	OriginConversationID string    `json:"originConversationId"`
 	OriginRunID          string    `json:"originRunId"`
+	CoverageKey          string    `json:"coverageKey,omitempty"`
+	CoverageSpec         string    `json:"coverageSpec,omitempty"`
+	WorkProfile          string    `json:"workProfile,omitempty"`
+	ProfileVersion       int       `json:"profileVersion,omitempty"`
+	SurfaceKind          string    `json:"surfaceKind,omitempty"`
+	ResourceClass        string    `json:"resourceClass,omitempty"`
+	CoverageSchema       string    `json:"coverageSchema,omitempty"`
+	EvidenceSchema       string    `json:"evidenceSchema,omitempty"`
 	Rationale            string    `json:"rationale"`
 	Expected             string    `json:"expectedEvidence"`
+	AnalysisPhase        string    `json:"analysisPhase,omitempty"`
+	Requires             []string  `json:"requires,omitempty"`
+	Produces             []string  `json:"produces,omitempty"`
 	Priority             int       `json:"priority"`
 	ParentID             string    `json:"parentFindingId"`
 	Attempts             int       `json:"attempts"`
@@ -41,17 +64,173 @@ type ProjectTestResult struct {
 
 // AssetTestCoverage 是按资产聚合后的测试覆盖统计，不受列表分页上限影响。
 type AssetTestCoverage struct {
-	TestsTotal         int
-	TestsCovered       int
-	TestsConfirmed     int
-	TestsOpen          int
-	TestsBlocked       int
-	TestsSuspicious    int
-	RequiredTotal      int
-	RequiredCovered    int
-	RequiredOpen       int
-	RequiredBlocked    int
-	RequiredSuspicious int
+	TestsTotal          int
+	TestsCovered        int
+	TestsConfirmed      int
+	TestsOpen           int
+	TestsBlocked        int
+	TestsBlockedDebt    int
+	TestsAssetBlocked   int
+	TestsSuspicious     int
+	RequiredTotal       int
+	RequiredCovered     int
+	RequiredOpen        int
+	RequiredBlocked     int
+	RequiredBlockedDebt int
+	RequiredSuspicious  int
+	TestsExhausted      int
+	RequiredExhausted   int
+}
+
+type ProjectTestCoverageSpec struct {
+	Kind           string `json:"kind"`
+	Method         string `json:"method,omitempty"`
+	Endpoint       string `json:"endpoint,omitempty"`
+	AuthContext    string `json:"authContext"`
+	Parameter      string `json:"parameter,omitempty"`
+	CaseKind       string `json:"caseKind"`
+	SourceFactID   string `json:"sourceFactId,omitempty"`
+	FilePath       string `json:"filePath,omitempty"`
+	Symbol         string `json:"symbol,omitempty"`
+	ArtifactHash   string `json:"artifactHash,omitempty"`
+	RVA            string `json:"rva,omitempty"`
+	SampleStrategy string `json:"sampleStrategy,omitempty"`
+}
+
+var coverageSpecKinds = map[string]bool{
+	"http":       true,
+	"source":     true,
+	"binary":     true,
+	"attachment": true,
+	"manual":     true,
+}
+
+const AssetAccessBlockedReasonPrefix = "asset_access_blocked"
+
+func IsAssetAccessBlockedReason(value string) bool {
+	value = strings.ToLower(strings.TrimSpace(value))
+	return strings.HasPrefix(value, AssetAccessBlockedReasonPrefix) ||
+		strings.HasPrefix(value, "[access_block:")
+}
+
+var coverageSpecCases = map[string]bool{
+	"missing":             true,
+	"empty":               true,
+	"single":              true,
+	"batch":               true,
+	"bounded_enumeration": true,
+	"boundary":            true,
+	"source_review":       true,
+	"binary_triage":       true,
+	"binary_analysis":     true,
+}
+
+func NormalizeProjectTestCoverage(raw string, technique string) (string, string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || raw == "{}" || raw == "null" {
+		return "", "", nil
+	}
+	if strings.HasPrefix(raw, `"`) {
+		var encoded string
+		if err := json.Unmarshal([]byte(raw), &encoded); err != nil {
+			return "", "", fmt.Errorf("coverage_spec 字符串解析失败: %w", err)
+		}
+		raw = strings.TrimSpace(encoded)
+	}
+	var spec ProjectTestCoverageSpec
+	if err := json.Unmarshal([]byte(raw), &spec); err != nil {
+		return "", "", fmt.Errorf("coverage_spec 解析失败: %w", err)
+	}
+	spec.Kind = strings.ToLower(strings.TrimSpace(spec.Kind))
+	spec.Method = strings.ToUpper(strings.TrimSpace(spec.Method))
+	spec.Endpoint = normalizeCoverageEndpoint(spec.Endpoint)
+	spec.AuthContext = strings.ToLower(strings.TrimSpace(spec.AuthContext))
+	spec.Parameter = strings.TrimSpace(spec.Parameter)
+	spec.CaseKind = strings.ToLower(strings.TrimSpace(spec.CaseKind))
+	spec.SourceFactID = strings.TrimSpace(spec.SourceFactID)
+	spec.FilePath = strings.TrimSpace(spec.FilePath)
+	spec.Symbol = strings.TrimSpace(spec.Symbol)
+	spec.ArtifactHash = strings.TrimSpace(spec.ArtifactHash)
+	spec.RVA = strings.TrimSpace(spec.RVA)
+	spec.SampleStrategy = strings.TrimSpace(spec.SampleStrategy)
+	if spec.Kind == "" {
+		switch {
+		case spec.Method != "" || spec.Endpoint != "":
+			spec.Kind = "http"
+		default:
+			spec.Kind = "manual"
+		}
+	}
+	if !coverageSpecKinds[spec.Kind] {
+		return "", "", fmt.Errorf("coverage_spec.kind 必须是 http/source/binary/attachment/manual")
+	}
+	if !coverageSpecCases[spec.CaseKind] {
+		return "", "", fmt.Errorf("coverage_spec.caseKind 不合法")
+	}
+	if spec.AuthContext == "" {
+		spec.AuthContext = "unknown"
+	}
+	if spec.Kind == "http" {
+		if spec.Method == "" || spec.Endpoint == "" {
+			return "", "", fmt.Errorf("HTTP coverage case 必须包含 method 和 endpoint")
+		}
+		if err := validateExactCoverageEndpoint(spec.Endpoint); err != nil {
+			return "", "", err
+		}
+		if err := validateCoverageParameter(spec.Parameter); err != nil {
+			return "", "", err
+		}
+	}
+	canonical, err := json.Marshal(spec)
+	if err != nil {
+		return "", "", fmt.Errorf("coverage_spec 编码失败: %w", err)
+	}
+	keyInput := string(canonical) + "\n" + strings.TrimSpace(technique)
+	sum := sha256.Sum256([]byte(keyInput))
+	return fmt.Sprintf("%x", sum[:]), string(canonical), nil
+}
+
+func validateExactCoverageEndpoint(value string) error {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return fmt.Errorf("HTTP coverage case endpoint 不能为空")
+	}
+	if strings.ContainsAny(value, "{}…\n\r\t ") || strings.Contains(value, "...") {
+		return fmt.Errorf("HTTP coverage case endpoint 必须是单一精确路径，不能包含占位符、多端点或省略号")
+	}
+	return nil
+}
+
+func validateCoverageParameter(value string) error {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return nil
+	}
+	for _, r := range value {
+		if (r >= 'a' && r <= 'z') ||
+			(r >= 'A' && r <= 'Z') ||
+			(r >= '0' && r <= '9') ||
+			strings.ContainsRune("_-.$[]", r) {
+			continue
+		}
+		return fmt.Errorf("HTTP coverage case parameter 必须是单一参数名，多个参数必须拆分为独立 case")
+	}
+	return nil
+}
+
+func normalizeCoverageEndpoint(value string) string {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return ""
+	}
+	parsed, err := url.Parse(value)
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
+		return value
+	}
+	parsed.Fragment = ""
+	parsed.Scheme = strings.ToLower(parsed.Scheme)
+	parsed.Host = strings.ToLower(parsed.Host)
+	return parsed.String()
 }
 
 var projectTestResultStatuses = map[string]bool{
@@ -82,7 +261,29 @@ const (
 
 	ProjectHypothesisTransientRetryPrefix = "worker_transient_failure_retry"
 	ProjectHypothesisServiceRestartPrefix = "worker_service_restart_retry"
+	ProjectHypothesisPrioritySwitchPrefix = "[priority_switch] "
+
+	FailureCategoryTargetWAF          = "target_waf"
+	FailureCategoryTargetUnreachable  = "target_unreachable"
+	FailureCategoryCredentialRequired = "credential_required"
+	FailureCategoryPlatformValidation = "platform_validation"
+	FailureCategoryWorkerFailure      = "worker_failure"
+	FailureCategoryDependencyMissing  = "dependency_missing"
 )
+
+func NormalizeFailureCategory(value string) string {
+	switch category := strings.ToLower(strings.TrimSpace(value)); category {
+	case FailureCategoryTargetWAF,
+		FailureCategoryTargetUnreachable,
+		FailureCategoryCredentialRequired,
+		FailureCategoryPlatformValidation,
+		FailureCategoryWorkerFailure,
+		FailureCategoryDependencyMissing:
+		return category
+	default:
+		return ""
+	}
+}
 
 func NormalizeProjectTestResultStatus(value string) (string, bool) {
 	status := strings.ToLower(strings.TrimSpace(value))
@@ -95,6 +296,15 @@ func NormalizeProjectTestResultStatus(value string) (string, bool) {
 		status = "running"
 	}
 	return status, projectTestResultStatuses[status]
+}
+
+func NormalizeProjectExecutionScope(value string) (string, bool) {
+	switch scope := strings.ToLower(strings.TrimSpace(value)); scope {
+	case ProjectExecutionScopeWebAsset, ProjectExecutionScopeArtifact, ProjectExecutionScopeProject:
+		return scope, true
+	default:
+		return "", false
+	}
 }
 
 func NormalizeProjectExecutionState(value string) (string, bool) {
@@ -190,16 +400,20 @@ func ProjectStatusFromExecution(executionState, outcomeState string) string {
 	}
 }
 
-const projectTestResultColumns = `id, project_id, asset_id, dimension, technique, status,
-	execution_state, outcome_state, state_reason,
+const projectTestResultColumns = `id, project_id, asset_id, execution_scope, scope_key, dimension, technique, status,
+	execution_state, outcome_state, state_reason, failure_category,
 	result, evidence, evidence_refs, confidence, finding_id, intent_id,
-	rationale, expected_evidence, priority, parent_finding_id, attempts, required,
+	coverage_key, coverage_spec, work_profile, profile_version, surface_kind,
+	resource_class, coverage_schema, evidence_schema,
+	rationale, expected_evidence, analysis_phase, requires_json, produces_json,
+	priority, parent_finding_id, attempts, required,
 	last_worker_session_id, last_started_at, last_finished_at, created_at, updated_at,
 	origin_conversation_id, origin_run_id`
 
 func scanProjectTestResult(scanner rowScanner) (ProjectTestResult, error) {
 	var item ProjectTestResult
 	var evidenceRefs string
+	var requiresJSON, producesJSON string
 	var lastStartedAt, lastFinishedAt int64
 	var createdAt int64
 	var updatedAt int64
@@ -207,20 +421,34 @@ func scanProjectTestResult(scanner rowScanner) (ProjectTestResult, error) {
 		&item.ID,
 		&item.ProjectID,
 		&item.AssetID,
+		&item.ExecutionScope,
+		&item.ScopeKey,
 		&item.Dimension,
 		&item.Technique,
 		&item.Status,
 		&item.ExecutionState,
 		&item.OutcomeState,
 		&item.StateReason,
+		&item.FailureCategory,
 		&item.Result,
 		&item.Evidence,
 		&evidenceRefs,
 		&item.Confidence,
 		&item.FindingID,
 		&item.IntentID,
+		&item.CoverageKey,
+		&item.CoverageSpec,
+		&item.WorkProfile,
+		&item.ProfileVersion,
+		&item.SurfaceKind,
+		&item.ResourceClass,
+		&item.CoverageSchema,
+		&item.EvidenceSchema,
 		&item.Rationale,
 		&item.Expected,
+		&item.AnalysisPhase,
+		&requiresJSON,
+		&producesJSON,
 		&item.Priority,
 		&item.ParentID,
 		&item.Attempts,
@@ -237,6 +465,8 @@ func scanProjectTestResult(scanner rowScanner) (ProjectTestResult, error) {
 		return item, err
 	}
 	item.EvidenceRefs = decodeEvidenceRefs(evidenceRefs)
+	item.Requires = decodeEvidenceRefs(requiresJSON)
+	item.Produces = decodeEvidenceRefs(producesJSON)
 	if lastStartedAt > 0 {
 		item.LastStartedAt = time.Unix(lastStartedAt, 0).UTC()
 	}
@@ -250,6 +480,7 @@ func scanProjectTestResult(scanner rowScanner) (ProjectTestResult, error) {
 
 type projectTestResultExecer interface {
 	ExecContext(context.Context, string, ...interface{}) (sql.Result, error)
+	QueryRowContext(context.Context, string, ...interface{}) *sql.Row
 }
 
 func (db *DB) UpsertProjectTestResult(
@@ -260,6 +491,14 @@ func (db *DB) UpsertProjectTestResult(
 	if err != nil {
 		return nil, err
 	}
+	if strings.TrimSpace(saved.CoverageKey) != "" {
+		return db.GetProjectTestResultByCoverageKey(
+			ctx,
+			saved.ProjectID,
+			saved.AssetID,
+			saved.CoverageKey,
+		)
+	}
 	return db.GetProjectTestResult(
 		ctx,
 		saved.ProjectID,
@@ -269,6 +508,85 @@ func (db *DB) UpsertProjectTestResult(
 	)
 }
 
+func (db *DB) GetProjectTestResultByCoverageKey(
+	ctx context.Context,
+	projectID string,
+	assetID string,
+	coverageKey string,
+) (*ProjectTestResult, error) {
+	row := db.QueryRowContext(
+		ctx,
+		`SELECT `+projectTestResultColumns+`
+		 FROM project_test_results
+		 WHERE project_id = ? AND asset_id = ? AND coverage_key = ?`,
+		strings.TrimSpace(projectID),
+		strings.TrimSpace(assetID),
+		strings.TrimSpace(coverageKey),
+	)
+	item, err := scanProjectTestResult(row)
+	if err != nil {
+		return nil, err
+	}
+	return &item, nil
+}
+
+func inferProjectExecutionScope(
+	ctx context.Context,
+	querier projectTestResultExecer,
+	item *ProjectTestResult,
+) {
+	if item == nil {
+		return
+	}
+	assetID := strings.TrimSpace(item.AssetID)
+	scope := ""
+	if assetID != "" {
+		var kind string
+		err := querier.QueryRowContext(
+			ctx,
+			`SELECT kind FROM assets
+			 WHERE id = ? AND project_id = ?`,
+			assetID,
+			strings.TrimSpace(item.ProjectID),
+		).Scan(&kind)
+		if err == nil {
+			switch strings.ToLower(strings.TrimSpace(kind)) {
+			case "url", "domain", "ip", "host":
+				scope = ProjectExecutionScopeWebAsset
+			case "source", "artifact":
+				scope = ProjectExecutionScopeArtifact
+			}
+		}
+	} else {
+		switch item.WorkProfile {
+		case "source_audit", "binary_static", "binary_dynamic":
+			scope = ProjectExecutionScopeArtifact
+		default:
+			if strings.TrimSpace(item.AnalysisPhase) != "" {
+				scope = ProjectExecutionScopeArtifact
+			}
+		}
+	}
+	if scope == "" {
+		scope = ProjectExecutionScopeProject
+	}
+	item.ExecutionScope = scope
+	if strings.TrimSpace(item.ScopeKey) == "" {
+		switch scope {
+		case ProjectExecutionScopeWebAsset, ProjectExecutionScopeArtifact:
+			if assetID != "" {
+				item.ScopeKey = "asset:" + assetID
+			}
+		}
+		if item.ScopeKey == "" && scope == ProjectExecutionScopeArtifact {
+			item.ScopeKey = "artifact:project:" + strings.TrimSpace(item.ProjectID)
+		}
+		if item.ScopeKey == "" {
+			item.ScopeKey = "project:" + strings.TrimSpace(item.ProjectID)
+		}
+	}
+}
+
 func upsertProjectTestResult(
 	ctx context.Context,
 	execer projectTestResultExecer,
@@ -276,6 +594,8 @@ func upsertProjectTestResult(
 ) (ProjectTestResult, error) {
 	item.ProjectID = strings.TrimSpace(item.ProjectID)
 	item.AssetID = strings.TrimSpace(item.AssetID)
+	item.ExecutionScope = strings.ToLower(strings.TrimSpace(item.ExecutionScope))
+	item.ScopeKey = strings.TrimSpace(item.ScopeKey)
 	item.Dimension = strings.TrimSpace(item.Dimension)
 	item.Technique = strings.TrimSpace(item.Technique)
 	item.Result = strings.TrimSpace(item.Result)
@@ -288,7 +608,41 @@ func upsertProjectTestResult(
 	item.Expected = strings.TrimSpace(item.Expected)
 	item.ParentID = strings.TrimSpace(item.ParentID)
 	item.StateReason = strings.TrimSpace(item.StateReason)
+	item.FailureCategory = NormalizeFailureCategory(item.FailureCategory)
 	item.LastWorkerSessionID = strings.TrimSpace(item.LastWorkerSessionID)
+	item.CoverageKey = strings.TrimSpace(item.CoverageKey)
+	item.CoverageSpec = strings.TrimSpace(item.CoverageSpec)
+	item.WorkProfile = strings.ToLower(strings.TrimSpace(item.WorkProfile))
+	if item.WorkProfile == "" {
+		item.WorkProfile = "legacy_auto"
+	}
+	item.SurfaceKind = strings.ToLower(strings.TrimSpace(item.SurfaceKind))
+	item.ResourceClass = strings.ToLower(strings.TrimSpace(item.ResourceClass))
+	if item.ResourceClass == "" {
+		item.ResourceClass = "network"
+	}
+	item.CoverageSchema = strings.TrimSpace(item.CoverageSchema)
+	item.EvidenceSchema = strings.TrimSpace(item.EvidenceSchema)
+	if item.ExecutionScope == "" {
+		inferProjectExecutionScope(ctx, execer, &item)
+	}
+	if item.ExecutionScope != "" {
+		scope, ok := NormalizeProjectExecutionScope(item.ExecutionScope)
+		if !ok {
+			return ProjectTestResult{}, fmt.Errorf("执行域不合法")
+		}
+		item.ExecutionScope = scope
+	}
+	coverageKey, coverageSpec, err := NormalizeProjectTestCoverage(item.CoverageSpec, item.Technique)
+	if err != nil {
+		return ProjectTestResult{}, err
+	}
+	if item.CoverageSpec != "" {
+		item.CoverageKey = coverageKey
+		item.CoverageSpec = coverageSpec
+	} else if item.CoverageKey != "" {
+		return ProjectTestResult{}, fmt.Errorf("coverage_key 存在时 coverage_spec 不能为空")
+	}
 	rawStatus := strings.TrimSpace(item.Status)
 	rawExecution := strings.TrimSpace(item.ExecutionState)
 	rawOutcome := strings.TrimSpace(item.OutcomeState)
@@ -348,6 +702,14 @@ func upsertProjectTestResult(
 	if err != nil {
 		return ProjectTestResult{}, err
 	}
+	requiresJSON, err := encodeEvidenceRefs(item.Requires)
+	if err != nil {
+		return ProjectTestResult{}, err
+	}
+	producesJSON, err := encodeEvidenceRefs(item.Produces)
+	if err != nil {
+		return ProjectTestResult{}, err
+	}
 	now := time.Now().UTC()
 	if item.ID == "" {
 		item.ID = newID()
@@ -368,14 +730,17 @@ func upsertProjectTestResult(
 	_, err = execer.ExecContext(
 		ctx,
 		`INSERT INTO project_test_results (
-			id, project_id, asset_id, dimension, technique, status,
-			execution_state, outcome_state, state_reason, result,
+			id, project_id, asset_id, execution_scope, scope_key, dimension, technique, status,
+			execution_state, outcome_state, state_reason, failure_category, result,
 			evidence, evidence_refs, confidence, finding_id, intent_id,
-			rationale, expected_evidence, priority, parent_finding_id, attempts,
+			coverage_key, coverage_spec, work_profile, profile_version, surface_kind,
+			resource_class, coverage_schema, evidence_schema,
+			rationale, expected_evidence, analysis_phase, requires_json, produces_json,
+			priority, parent_finding_id, attempts,
 			required, last_worker_session_id, last_started_at, last_finished_at,
 			created_at, updated_at, origin_conversation_id, origin_run_id
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(project_id, asset_id, dimension, technique) DO UPDATE SET
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT DO UPDATE SET
 			status = CASE
 				WHEN project_test_results.status = 'stopped'
 					AND project_test_results.state_reason = 'user_asset_stopped'
@@ -394,6 +759,16 @@ func upsertProjectTestResult(
 				THEN project_test_results.execution_state
 				ELSE excluded.execution_state
 			END,
+			execution_scope = CASE
+				WHEN project_test_results.execution_scope <> '' THEN project_test_results.execution_scope
+				WHEN excluded.execution_scope <> '' THEN excluded.execution_scope
+				ELSE ''
+			END,
+			scope_key = CASE
+				WHEN project_test_results.scope_key <> '' THEN project_test_results.scope_key
+				WHEN excluded.scope_key <> '' THEN excluded.scope_key
+				ELSE ''
+			END,
 			outcome_state = CASE
 				WHEN project_test_results.status = 'stopped'
 					AND project_test_results.state_reason = 'user_asset_stopped'
@@ -411,6 +786,11 @@ func upsertProjectTestResult(
 				THEN project_test_results.state_reason
 				WHEN excluded.state_reason <> '' THEN excluded.state_reason
 				ELSE project_test_results.state_reason
+			END,
+			failure_category = CASE
+				WHEN excluded.failure_category <> '' THEN excluded.failure_category
+				WHEN excluded.execution_state IN ('open', 'running', 'done') THEN ''
+				ELSE project_test_results.failure_category
 			END,
 			result = CASE
 				WHEN project_test_results.status = 'stopped'
@@ -451,6 +831,38 @@ func upsertProjectTestResult(
 				WHEN excluded.intent_id <> '' THEN excluded.intent_id
 				ELSE project_test_results.intent_id
 			END,
+			coverage_key = CASE
+				WHEN excluded.coverage_key <> '' THEN excluded.coverage_key
+				ELSE project_test_results.coverage_key
+			END,
+			coverage_spec = CASE
+				WHEN excluded.coverage_spec NOT IN ('', '{}') THEN excluded.coverage_spec
+				ELSE project_test_results.coverage_spec
+			END,
+			work_profile = CASE
+				WHEN excluded.work_profile <> 'legacy_auto' THEN excluded.work_profile
+				ELSE project_test_results.work_profile
+			END,
+			profile_version = CASE
+				WHEN excluded.profile_version > 0 THEN excluded.profile_version
+				ELSE project_test_results.profile_version
+			END,
+			surface_kind = CASE
+				WHEN excluded.surface_kind <> '' THEN excluded.surface_kind
+				ELSE project_test_results.surface_kind
+			END,
+			resource_class = CASE
+				WHEN excluded.resource_class <> 'network' THEN excluded.resource_class
+				ELSE project_test_results.resource_class
+			END,
+			coverage_schema = CASE
+				WHEN excluded.coverage_schema <> '' THEN excluded.coverage_schema
+				ELSE project_test_results.coverage_schema
+			END,
+			evidence_schema = CASE
+				WHEN excluded.evidence_schema <> '' THEN excluded.evidence_schema
+				ELSE project_test_results.evidence_schema
+			END,
 			rationale = CASE
 				WHEN excluded.rationale <> '' THEN excluded.rationale
 				ELSE project_test_results.rationale
@@ -458,6 +870,18 @@ func upsertProjectTestResult(
 			expected_evidence = CASE
 				WHEN excluded.expected_evidence <> '' THEN excluded.expected_evidence
 				ELSE project_test_results.expected_evidence
+			END,
+			analysis_phase = CASE
+				WHEN excluded.analysis_phase <> '' THEN excluded.analysis_phase
+				ELSE project_test_results.analysis_phase
+			END,
+			requires_json = CASE
+				WHEN excluded.requires_json NOT IN ('', '[]') THEN excluded.requires_json
+				ELSE project_test_results.requires_json
+			END,
+			produces_json = CASE
+				WHEN excluded.produces_json NOT IN ('', '[]') THEN excluded.produces_json
+				ELSE project_test_results.produces_json
 			END,
 			priority = CASE
 				WHEN excluded.priority > project_test_results.priority THEN excluded.priority
@@ -511,20 +935,34 @@ func upsertProjectTestResult(
 		item.ID,
 		item.ProjectID,
 		item.AssetID,
+		item.ExecutionScope,
+		item.ScopeKey,
 		item.Dimension,
 		item.Technique,
 		status,
 		execution,
 		outcome,
 		item.StateReason,
+		item.FailureCategory,
 		item.Result,
 		item.Evidence,
 		evidenceRefs,
 		item.Confidence,
 		item.FindingID,
 		item.IntentID,
+		item.CoverageKey,
+		item.CoverageSpec,
+		item.WorkProfile,
+		item.ProfileVersion,
+		item.SurfaceKind,
+		item.ResourceClass,
+		item.CoverageSchema,
+		item.EvidenceSchema,
 		item.Rationale,
 		item.Expected,
+		item.AnalysisPhase,
+		requiresJSON,
+		producesJSON,
 		item.Priority,
 		item.ParentID,
 		item.Attempts,
@@ -602,6 +1040,460 @@ func (db *DB) ListProjectTestResults(
 		items = append(items, item)
 	}
 	return items, rows.Err()
+}
+
+func (db *DB) ListDependencyBlockedProjectHypotheses(
+	ctx context.Context,
+	projectID string,
+	assetID string,
+	factKey string,
+) ([]ProjectTestResult, error) {
+	rows, err := db.QueryContext(
+		ctx,
+		`SELECT `+projectTestResultColumns+`
+		 FROM project_test_results
+		 WHERE project_id = ?
+		   AND asset_id = ?
+		   AND status = 'blocked'
+		   AND execution_state = 'blocked'
+		   AND state_reason LIKE 'dependency_wait:%'
+		   AND requires_json NOT IN ('', '[]')
+		   AND EXISTS (
+		     SELECT 1
+		     FROM json_each(
+		       CASE WHEN json_valid(project_test_results.requires_json)
+		            THEN project_test_results.requires_json ELSE '[]' END
+		     )
+		     WHERE value = ?
+		   )
+		 ORDER BY priority DESC, created_at ASC`,
+		strings.TrimSpace(projectID),
+		strings.TrimSpace(assetID),
+		strings.TrimSpace(factKey),
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := make([]ProjectTestResult, 0)
+	for rows.Next() {
+		item, scanErr := scanProjectTestResult(rows)
+		if scanErr != nil {
+			return nil, scanErr
+		}
+		items = append(items, item)
+	}
+	return items, rows.Err()
+}
+
+func (db *DB) ProjectFactKeyUsedByAuditDAG(
+	ctx context.Context,
+	projectID string,
+	factKey string,
+) (bool, error) {
+	var used bool
+	err := db.QueryRowContext(
+		ctx,
+		`SELECT EXISTS (
+		   SELECT 1
+		   FROM project_test_results
+		   WHERE project_id = ?
+		     AND (
+		       EXISTS (
+		         SELECT 1
+		         FROM json_each(
+		           CASE WHEN json_valid(project_test_results.requires_json)
+		                THEN project_test_results.requires_json ELSE '[]' END
+		         )
+		         WHERE value = ?
+		       )
+		       OR EXISTS (
+		         SELECT 1
+		         FROM json_each(
+		           CASE WHEN json_valid(project_test_results.produces_json)
+		                THEN project_test_results.produces_json ELSE '[]' END
+		         )
+		         WHERE value = ?
+		       )
+		     )
+		 )`,
+		strings.TrimSpace(projectID),
+		strings.TrimSpace(factKey),
+		strings.TrimSpace(factKey),
+	).Scan(&used)
+	return used, err
+}
+
+func (db *DB) ProjectIntentProducesFactKey(
+	ctx context.Context,
+	projectID string,
+	assetID string,
+	intentID string,
+	factKey string,
+) (bool, error) {
+	var produced bool
+	err := db.QueryRowContext(
+		ctx,
+		`SELECT EXISTS (
+		   SELECT 1
+		   FROM project_test_results
+		   WHERE project_id = ?
+		     AND asset_id = ?
+		     AND intent_id = ?
+		     AND status NOT IN ('blocked', 'stopped')
+		     AND execution_state NOT IN ('blocked', 'stopped')
+		     AND EXISTS (
+		       SELECT 1
+		       FROM json_each(
+		         CASE WHEN json_valid(project_test_results.produces_json)
+		              THEN project_test_results.produces_json ELSE '[]' END
+		       )
+		       WHERE value = ?
+		     )
+		 )`,
+		strings.TrimSpace(projectID),
+		strings.TrimSpace(assetID),
+		strings.TrimSpace(intentID),
+		strings.TrimSpace(factKey),
+	).Scan(&produced)
+	return produced, err
+}
+
+func (db *DB) AppendProjectHypothesisProducedFacts(
+	ctx context.Context,
+	projectID string,
+	assetID string,
+	intentID string,
+	factKeys []string,
+) (bool, error) {
+	projectID = strings.TrimSpace(projectID)
+	assetID = strings.TrimSpace(assetID)
+	intentID = strings.TrimSpace(intentID)
+	if projectID == "" || intentID == "" {
+		return false, fmt.Errorf("项目和 intent 不能为空")
+	}
+	keys := normalizeEvidenceRefs(factKeys)
+	if len(keys) == 0 {
+		return false, nil
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var hypothesisID, producesJSON string
+	if err := tx.QueryRowContext(
+		ctx,
+		`SELECT id, produces_json
+		 FROM project_test_results
+		 WHERE project_id = ?
+		   AND asset_id = ?
+		   AND intent_id = ?
+		   AND status NOT IN ('blocked', 'stopped')
+		   AND execution_state NOT IN ('blocked', 'stopped')
+		 LIMIT 1`,
+		projectID,
+		assetID,
+		intentID,
+	).Scan(&hypothesisID, &producesJSON); err != nil {
+		if err == sql.ErrNoRows {
+			return false, nil
+		}
+		return false, err
+	}
+	produced := decodeEvidenceRefs(producesJSON)
+	merged := append([]string(nil), produced...)
+	seen := make(map[string]bool, len(merged)+len(keys))
+	for _, key := range merged {
+		seen[strings.TrimSpace(key)] = true
+	}
+	changed := false
+	for _, key := range keys {
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		merged = append(merged, key)
+		changed = true
+	}
+	if !changed {
+		return false, nil
+	}
+	encoded, err := encodeEvidenceRefs(merged)
+	if err != nil {
+		return false, err
+	}
+	if _, err := tx.ExecContext(
+		ctx,
+		`UPDATE project_test_results
+		 SET produces_json = ?, updated_at = ?
+		 WHERE project_id = ? AND id = ?`,
+		encoded,
+		time.Now().UTC().Unix(),
+		projectID,
+		hypothesisID,
+	); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func (db *DB) ReconcileAuditFactProducerDeclarations(ctx context.Context) (int, error) {
+	rows, err := db.QueryContext(
+		ctx,
+		`SELECT `+projectFactSelectColumns+`
+		 FROM project_facts fact
+		 WHERE fact.valid_to = 0
+		   AND fact.tainted = 0
+		   AND fact.confidence >= 70
+		   AND TRIM(fact.evidence) <> ''
+		   AND fact.contradicted_by = ''
+		   AND fact.conflict_reason = ''
+		   AND fact.relation LIKE '%intent:%'
+		   AND (
+		     fact.key LIKE '%/inventory'
+		     OR EXISTS (
+		       SELECT 1
+		       FROM project_test_results dependency
+		       WHERE dependency.project_id = fact.project_id
+		         AND dependency.asset_id = fact.asset_id
+		         AND EXISTS (
+		           SELECT 1
+		           FROM json_each(
+		             CASE WHEN json_valid(dependency.requires_json)
+		                  THEN dependency.requires_json ELSE '[]' END
+		           )
+		           WHERE value = fact.key
+		         )
+		     )
+		   )`,
+	)
+	if err != nil {
+		return 0, err
+	}
+	facts := make([]ProjectFact, 0)
+	for rows.Next() {
+		item, scanErr := scanProjectFact(rows)
+		if scanErr != nil {
+			_ = rows.Close()
+			return 0, scanErr
+		}
+		facts = append(facts, item)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return 0, err
+	}
+	_ = rows.Close()
+
+	changedByProject := map[string]int{}
+	for _, fact := range facts {
+		for _, token := range strings.Fields(fact.Relation) {
+			intentID := strings.TrimSpace(strings.TrimPrefix(token, "intent:"))
+			if intentID == token || intentID == "" {
+				continue
+			}
+			changed, appendErr := db.AppendProjectHypothesisProducedFacts(
+				ctx,
+				fact.ProjectID,
+				fact.AssetID,
+				intentID,
+				[]string{fact.Key},
+			)
+			if appendErr != nil {
+				return 0, appendErr
+			}
+			if changed {
+				changedByProject[fact.ProjectID]++
+			}
+		}
+	}
+	total := 0
+	for projectID, count := range changedByProject {
+		total += count
+		if err := db.AddAuditLog(ctx, AuditLog{
+			UserID:       "",
+			Username:     "system:audit-dag-migration",
+			Action:       "audit_dag.producer_declarations_reconciled",
+			ResourceType: "project",
+			ResourceID:   projectID,
+			Result:       "success",
+			Detail:       fmt.Sprintf("updated_hypotheses=%d", count),
+		}); err != nil {
+			return total, err
+		}
+	}
+	return total, nil
+}
+
+func (db *DB) ReleaseProjectHypothesisDependencies(
+	ctx context.Context,
+	projectID string,
+	hypothesisID string,
+	intentID string,
+) (bool, error) {
+	projectID = strings.TrimSpace(projectID)
+	hypothesisID = strings.TrimSpace(hypothesisID)
+	intentID = strings.TrimSpace(intentID)
+	if projectID == "" || hypothesisID == "" {
+		return false, fmt.Errorf("项目和假设不能为空")
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	now := time.Now().UTC()
+	var assetID, stateReason, requiresJSON string
+	if err := tx.QueryRowContext(
+		ctx,
+		`SELECT asset_id, state_reason, requires_json
+		 FROM project_test_results
+		 WHERE project_id = ? AND id = ?`,
+		projectID,
+		hypothesisID,
+	).Scan(&assetID, &stateReason, &requiresJSON); err != nil {
+		return false, err
+	}
+	if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(stateReason)), "dependency_wait:") {
+		return false, nil
+	}
+	if strings.TrimSpace(assetID) != "" {
+		var workState string
+		err := tx.QueryRowContext(
+			ctx,
+			`SELECT work_state
+			 FROM project_asset_work
+			 WHERE project_id = ? AND asset_id = ?
+			 LIMIT 1`,
+			projectID,
+			assetID,
+		).Scan(&workState)
+		if err != nil && err != sql.ErrNoRows {
+			return false, err
+		}
+		switch strings.ToLower(strings.TrimSpace(workState)) {
+		case AssetWorkBlocked, AssetWorkAwaitingUser:
+			return false, nil
+		}
+	}
+	ready, err := auditDependenciesReady(
+		ctx,
+		tx,
+		projectID,
+		assetID,
+		requiresJSON,
+	)
+	if err != nil {
+		return false, err
+	}
+	if !ready {
+		return false, nil
+	}
+	result, err := tx.ExecContext(
+		ctx,
+		`UPDATE project_test_results
+		 SET status = 'untested',
+		     execution_state = 'open',
+		     outcome_state = 'unknown',
+		     state_reason = 'dependency_satisfied',
+		     updated_at = ?
+		 WHERE project_id = ? AND id = ?
+		   AND status = 'blocked'
+		   AND execution_state = 'blocked'
+		   AND state_reason LIKE 'dependency_wait:%'`,
+		now.Unix(),
+		projectID,
+		hypothesisID,
+	)
+	if err != nil {
+		return false, err
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	if affected == 0 {
+		return false, nil
+	}
+	if intentID != "" {
+		result, err := tx.ExecContext(
+			ctx,
+			`UPDATE project_graph_nodes
+			 SET status = 'open', updated_at = ?
+			 WHERE project_id = ? AND id = ? AND kind = 'intent' AND status = 'blocked'`,
+			now.Unix(),
+			projectID,
+			intentID,
+		)
+		if err != nil {
+			return false, err
+		}
+		affected, err := result.RowsAffected()
+		if err != nil {
+			return false, err
+		}
+		if affected == 0 {
+			var status string
+			if err := tx.QueryRowContext(
+				ctx,
+				`SELECT status FROM project_graph_nodes
+				 WHERE project_id = ? AND id = ? AND kind = 'intent'`,
+				projectID,
+				intentID,
+			).Scan(&status); err != nil {
+				return false, err
+			}
+			if status != "open" {
+				return false, fmt.Errorf("解锁依赖时意图节点状态不同步: %s", status)
+			}
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func auditDependenciesReady(
+	ctx context.Context,
+	querier projectHypothesisRowQuerier,
+	projectID string,
+	assetID string,
+	requiresJSON string,
+) (bool, error) {
+	var ready bool
+	err := querier.QueryRowContext(
+		ctx,
+		`SELECT NOT EXISTS (
+		   SELECT 1
+		   FROM json_each(
+		     CASE WHEN json_valid(?) THEN ? ELSE '[]' END
+		   ) AS required
+		   WHERE TRIM(required.value) <> ''
+		     AND NOT EXISTS (
+		       SELECT 1
+		       FROM project_facts fact
+		       WHERE fact.project_id = ?
+		         AND fact.asset_id = ?
+		         AND fact.key = required.value
+		         AND fact.valid_to = 0
+		         AND fact.tainted = 0
+		         AND fact.confidence >= 70
+		         AND TRIM(fact.evidence) <> ''
+		         AND fact.contradicted_by = ''
+		         AND fact.conflict_reason = ''
+		     )
+		 )`,
+		strings.TrimSpace(requiresJSON),
+		strings.TrimSpace(requiresJSON),
+		strings.TrimSpace(projectID),
+		strings.TrimSpace(assetID),
+	).Scan(&ready)
+	return ready, err
 }
 
 // ListProjectTestResultsByStatus 返回所有项目中指定状态的假设，用于启动时证据复核。
@@ -715,7 +1607,20 @@ func (db *DB) AggregateProjectTestCoverage(
 			COALESCE(SUM(CASE WHEN status = 'confirmed' THEN 1 ELSE 0 END), 0),
 			COALESCE(SUM(CASE WHEN status IN ('untested', 'running', 'paused') THEN 1 ELSE 0 END), 0),
 			COALESCE(SUM(CASE WHEN status = 'blocked' THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE
+				WHEN status = 'blocked'
+				 AND NOT (LOWER(TRIM(state_reason)) LIKE 'asset_access_blocked%'
+				       OR LOWER(TRIM(state_reason)) LIKE '[access_block:%')
+				THEN 1 ELSE 0
+			END), 0),
+			COALESCE(SUM(CASE
+				WHEN status = 'blocked'
+				 AND (LOWER(TRIM(state_reason)) LIKE 'asset_access_blocked%'
+				   OR LOWER(TRIM(state_reason)) LIKE '[access_block:%')
+				THEN 1 ELSE 0
+			END), 0),
 			COALESCE(SUM(CASE WHEN status = 'suspicious' THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN status = 'exhausted' THEN 1 ELSE 0 END), 0),
 			COALESCE(SUM(CASE WHEN required = 1 THEN 1 ELSE 0 END), 0),
 			COALESCE(SUM(CASE
 				WHEN required = 1 AND status IN ('tested_clean', 'confirmed') THEN 1
@@ -730,7 +1635,17 @@ func (db *DB) AggregateProjectTestCoverage(
 				ELSE 0
 			END), 0),
 			COALESCE(SUM(CASE
+				WHEN required = 1 AND status = 'blocked'
+				 AND NOT (LOWER(TRIM(state_reason)) LIKE 'asset_access_blocked%'
+				       OR LOWER(TRIM(state_reason)) LIKE '[access_block:%')
+				THEN 1 ELSE 0
+			END), 0),
+			COALESCE(SUM(CASE
 				WHEN required = 1 AND status = 'suspicious' THEN 1
+				ELSE 0
+			END), 0),
+			COALESCE(SUM(CASE
+				WHEN required = 1 AND status = 'exhausted' THEN 1
 				ELSE 0
 			END), 0)
 		 FROM project_test_results
@@ -754,12 +1669,17 @@ func (db *DB) AggregateProjectTestCoverage(
 			&item.TestsConfirmed,
 			&item.TestsOpen,
 			&item.TestsBlocked,
+			&item.TestsBlockedDebt,
+			&item.TestsAssetBlocked,
 			&item.TestsSuspicious,
+			&item.TestsExhausted,
 			&item.RequiredTotal,
 			&item.RequiredCovered,
 			&item.RequiredOpen,
 			&item.RequiredBlocked,
+			&item.RequiredBlockedDebt,
 			&item.RequiredSuspicious,
+			&item.RequiredExhausted,
 		); err != nil {
 			return nil, err
 		}
@@ -911,7 +1831,7 @@ func (db *DB) ClaimNextProjectHypothesis(
 	ctx context.Context,
 	projectID string,
 ) (*ProjectTestResult, error) {
-	return db.claimNextProjectHypothesis(ctx, projectID, "", "")
+	return db.claimNextProjectHypothesis(ctx, projectID, "", "", false, "")
 }
 
 func (db *DB) ClaimNextProjectHypothesisForConversation(
@@ -923,7 +1843,19 @@ func (db *DB) ClaimNextProjectHypothesisForConversation(
 	if conversationID == "" {
 		return nil, nil
 	}
-	return db.claimNextProjectHypothesis(ctx, projectID, conversationID, "")
+	return db.claimNextProjectHypothesis(ctx, projectID, conversationID, "", false, "")
+}
+
+func (db *DB) ClaimNextAssetlessProjectHypothesisForConversation(
+	ctx context.Context,
+	projectID string,
+	conversationID string,
+) (*ProjectTestResult, error) {
+	conversationID = strings.TrimSpace(conversationID)
+	if conversationID == "" {
+		return nil, nil
+	}
+	return db.claimNextProjectHypothesis(ctx, projectID, conversationID, "", true, "")
 }
 
 func (db *DB) ClaimNextProjectHypothesisForConversationAsset(
@@ -937,7 +1869,35 @@ func (db *DB) ClaimNextProjectHypothesisForConversationAsset(
 	if conversationID == "" || assetID == "" {
 		return nil, nil
 	}
-	return db.claimNextProjectHypothesis(ctx, projectID, conversationID, assetID)
+	return db.claimNextProjectHypothesis(
+		ctx,
+		projectID,
+		conversationID,
+		assetID,
+		false,
+		" AND candidate.execution_scope = '"+ProjectExecutionScopeWebAsset+"'",
+	)
+}
+
+func (db *DB) ClaimNextNonWebProjectHypothesisForConversation(
+	ctx context.Context,
+	projectID string,
+	conversationID string,
+) (*ProjectTestResult, error) {
+	conversationID = strings.TrimSpace(conversationID)
+	if conversationID == "" {
+		return nil, nil
+	}
+	return db.claimNextProjectHypothesis(
+		ctx,
+		projectID,
+		conversationID,
+		"",
+		false,
+		" AND candidate.execution_scope IN ('"+
+			ProjectExecutionScopeArtifact+"','"+
+			ProjectExecutionScopeProject+"')",
+	)
 }
 
 func (db *DB) claimNextProjectHypothesis(
@@ -945,6 +1905,32 @@ func (db *DB) claimNextProjectHypothesis(
 	projectID string,
 	originConversationID string,
 	assetID string,
+	assetlessOnly bool,
+	scopeFilter string,
+) (*ProjectTestResult, error) {
+	return claimNextProjectHypothesisWithQuerier(
+		ctx,
+		db,
+		projectID,
+		originConversationID,
+		assetID,
+		assetlessOnly,
+		scopeFilter,
+	)
+}
+
+type projectHypothesisRowQuerier interface {
+	QueryRowContext(context.Context, string, ...interface{}) *sql.Row
+}
+
+func claimNextProjectHypothesisWithQuerier(
+	ctx context.Context,
+	querier projectHypothesisRowQuerier,
+	projectID string,
+	originConversationID string,
+	assetID string,
+	assetlessOnly bool,
+	scopeFilter string,
 ) (*ProjectTestResult, error) {
 	now := time.Now().UTC()
 	originFilter := ""
@@ -952,6 +1938,9 @@ func (db *DB) claimNextProjectHypothesis(
 		originFilter = " AND candidate.origin_conversation_id = ?"
 	}
 	assetFilter := ""
+	if assetlessOnly {
+		assetFilter = " AND candidate.asset_id = ''"
+	}
 	if strings.TrimSpace(assetID) != "" {
 		assetFilter = " AND candidate.asset_id = ?"
 	}
@@ -970,7 +1959,29 @@ func (db *DB) claimNextProjectHypothesis(
 			WHERE candidate.project_id = ?
 			  ` + originFilter + `
 			  ` + assetFilter + `
+			  ` + scopeFilter + `
 			  AND (candidate.execution_state = 'open' OR candidate.status = 'untested')
+			  AND NOT EXISTS (
+			    SELECT 1
+			    FROM json_each(
+			      CASE WHEN json_valid(candidate.requires_json)
+			           THEN candidate.requires_json ELSE '[]' END
+			    ) AS required
+			    WHERE TRIM(required.value) <> ''
+			      AND NOT EXISTS (
+			        SELECT 1
+			        FROM project_facts fact
+			        WHERE fact.project_id = candidate.project_id
+			          AND fact.asset_id = candidate.asset_id
+			          AND fact.key = required.value
+			          AND fact.valid_to = 0
+			          AND fact.tainted = 0
+			          AND fact.confidence >= 70
+			          AND TRIM(fact.evidence) <> ''
+			          AND fact.contradicted_by = ''
+			          AND fact.conflict_reason = ''
+			      )
+			  )
 			ORDER BY (
 				candidate.priority + MIN(
 					30,
@@ -998,7 +2009,7 @@ func (db *DB) claimNextProjectHypothesis(
 	if strings.TrimSpace(assetID) != "" {
 		args = append(args, strings.TrimSpace(assetID))
 	}
-	row := db.QueryRowContext(ctx, query, args...)
+	row := querier.QueryRowContext(ctx, query, args...)
 	item, err := scanProjectTestResult(row)
 	if err == sql.ErrNoRows {
 		return nil, nil
@@ -1056,6 +2067,7 @@ func (db *DB) ResetProjectHypothesisIfRunning(
 		 SET status = 'untested',
 		     execution_state = 'open',
 		     state_reason = ?,
+		     failure_category = '',
 		     evidence = CASE
 		         WHEN ? = '' OR instr(evidence, ?) > 0 THEN evidence
 		         WHEN evidence = '' THEN ?
@@ -1073,6 +2085,101 @@ func (db *DB) ResetProjectHypothesisIfRunning(
 		id,
 	)
 	return err
+}
+
+func (db *DB) ResetProjectHypothesisAfterInfrastructureFailure(
+	ctx context.Context,
+	id string,
+	reason string,
+) error {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return nil
+	}
+	reason = strings.TrimSpace(reason)
+	now := time.Now().UTC()
+	result, err := db.ExecContext(
+		ctx,
+		`UPDATE project_test_results
+		 SET status = 'untested',
+		     execution_state = 'open',
+		     state_reason = ?,
+		     failure_category = '',
+		     attempts = MAX(0, attempts - 1),
+		     evidence = CASE
+		         WHEN ? = '' OR instr(evidence, ?) > 0 THEN evidence
+		         WHEN evidence = '' THEN ?
+		         ELSE evidence || char(10) || char(10) || ?
+		     END,
+		     updated_at = ?
+		 WHERE id = ?
+		   AND (execution_state = 'running' OR status = 'running')`,
+		reason,
+		reason,
+		reason,
+		reason,
+		reason,
+		now.Unix(),
+		id,
+	)
+	if err != nil {
+		return err
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return sql.ErrNoRows
+	}
+	return nil
+}
+
+// ReopenProjectHypothesisForRecheck reuses an existing terminal hypothesis for
+// one bounded recheck instead of creating a duplicate intent.
+func (db *DB) ReopenProjectHypothesisForRecheck(
+	ctx context.Context,
+	projectID string,
+	conversationID string,
+	hypothesisID string,
+	reason string,
+) (*ProjectTestResult, error) {
+	projectID = strings.TrimSpace(projectID)
+	conversationID = strings.TrimSpace(conversationID)
+	hypothesisID = strings.TrimSpace(hypothesisID)
+	reason = strings.TrimSpace(reason)
+	if projectID == "" || hypothesisID == "" {
+		return nil, fmt.Errorf("项目和 hypothesis 不能为空")
+	}
+	if reason == "" {
+		reason = "[recheck] closeout 复核"
+	}
+	row := db.QueryRowContext(
+		ctx,
+		`UPDATE project_test_results
+		 SET status = 'untested',
+		     execution_state = 'open',
+		     outcome_state = 'unknown',
+		     state_reason = ?,
+		     failure_category = '',
+		     last_finished_at = 0,
+		     updated_at = ?
+		 WHERE project_id = ? AND id = ?
+		   AND (? = '' OR origin_conversation_id = '' OR origin_conversation_id = ?)
+		   AND status IN ('suspicious', 'exhausted', 'blocked')
+		 RETURNING `+projectTestResultColumns,
+		reason,
+		time.Now().UTC().Unix(),
+		projectID,
+		hypothesisID,
+		conversationID,
+		conversationID,
+	)
+	item, err := scanProjectTestResult(row)
+	if err != nil {
+		return nil, err
+	}
+	return &item, nil
 }
 
 // ResetRunningProjectHypotheses 在服务启动时释放上一次进程遗留的 running 假设。
@@ -1332,6 +2439,28 @@ func (db *DB) CountActiveProjectHypothesesForConversation(
 	return count, err
 }
 
+func (db *DB) CountActiveAssetlessProjectHypothesesForConversation(
+	ctx context.Context,
+	projectID string,
+	conversationID string,
+) (int, error) {
+	var count int
+	err := db.QueryRowContext(
+		ctx,
+		`SELECT COUNT(*) FROM project_test_results
+		 WHERE project_id = ?
+		   AND origin_conversation_id = ?
+		   AND asset_id = ''
+		   AND (
+		     execution_state IN ('open', 'running', 'paused')
+		     OR status IN ('untested', 'running', 'paused')
+		   )`,
+		strings.TrimSpace(projectID),
+		strings.TrimSpace(conversationID),
+	).Scan(&count)
+	return count, err
+}
+
 func (db *DB) CountActiveProjectHypothesesForConversationAsset(
 	ctx context.Context,
 	projectID string,
@@ -1352,6 +2481,24 @@ func (db *DB) CountActiveProjectHypothesesForConversationAsset(
 		strings.TrimSpace(projectID),
 		strings.TrimSpace(conversationID),
 		strings.TrimSpace(assetID),
+	).Scan(&count)
+	return count, err
+}
+
+func (db *DB) CountProjectHypothesesForAssetSince(
+	ctx context.Context,
+	projectID string,
+	assetID string,
+	since time.Time,
+) (int, error) {
+	var count int
+	err := db.QueryRowContext(
+		ctx,
+		`SELECT COUNT(*) FROM project_test_results
+		 WHERE project_id = ? AND asset_id = ? AND created_at >= ?`,
+		strings.TrimSpace(projectID),
+		strings.TrimSpace(assetID),
+		since.Unix(),
 	).Scan(&count)
 	return count, err
 }
@@ -1504,6 +2651,92 @@ func (db *DB) ResumePausedProjectHypothesesForConversation(
 		}
 	}
 	return result.RowsAffected()
+}
+
+func (db *DB) ResumePriorityPausedProjectHypothesesForAsset(
+	ctx context.Context,
+	projectID string,
+	conversationID string,
+	assetID string,
+) (int64, error) {
+	projectID = strings.TrimSpace(projectID)
+	conversationID = strings.TrimSpace(conversationID)
+	assetID = strings.TrimSpace(assetID)
+	if projectID == "" || conversationID == "" || assetID == "" {
+		return 0, fmt.Errorf("项目、会话和资产不能为空")
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	rows, err := tx.QueryContext(
+		ctx,
+		`SELECT intent_id FROM project_test_results
+		 WHERE project_id = ? AND origin_conversation_id = ? AND asset_id = ?
+		   AND (execution_state = 'paused' OR status = 'paused')
+		   AND instr(state_reason, ?) = 1
+		   AND intent_id <> ''`,
+		projectID,
+		conversationID,
+		assetID,
+		ProjectHypothesisPrioritySwitchPrefix,
+	)
+	if err != nil {
+		return 0, err
+	}
+	intentIDs := make([]string, 0)
+	for rows.Next() {
+		intentID := ""
+		if err := rows.Scan(&intentID); err != nil {
+			_ = rows.Close()
+			return 0, err
+		}
+		if intentID = strings.TrimSpace(intentID); intentID != "" {
+			intentIDs = append(intentIDs, intentID)
+		}
+	}
+	if err := rows.Close(); err != nil {
+		return 0, err
+	}
+	now := time.Now().UTC()
+	result, err := tx.ExecContext(
+		ctx,
+		`UPDATE project_test_results
+		 SET status = 'untested',
+		     execution_state = 'open',
+		     state_reason = '',
+		     updated_at = ?
+		 WHERE project_id = ? AND origin_conversation_id = ? AND asset_id = ?
+		   AND (execution_state = 'paused' OR status = 'paused')
+		   AND instr(state_reason, ?) = 1`,
+		now.Unix(),
+		projectID,
+		conversationID,
+		assetID,
+		ProjectHypothesisPrioritySwitchPrefix,
+	)
+	if err != nil {
+		return 0, err
+	}
+	if len(intentIDs) > 0 {
+		args := buildIDArgs([]interface{}{now.Unix(), projectID}, intentIDs)
+		if _, err := tx.ExecContext(
+			ctx,
+			`UPDATE project_graph_nodes
+			 SET status = 'open', updated_at = ?
+			 WHERE project_id = ? AND kind = 'intent'
+			   AND id IN (`+placeholders(len(intentIDs))+`)`,
+			args...,
+		); err != nil {
+			return 0, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	affected, _ := result.RowsAffected()
+	return affected, nil
 }
 
 func (db *DB) StopRunningProjectHypothesesForConversation(

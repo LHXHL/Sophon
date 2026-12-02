@@ -760,6 +760,8 @@ func proactiveKindLabel(kind string) string {
 		return "后台编排已结束"
 	case "orchestration_failed":
 		return "后台编排失败"
+	case "orchestration_waiting_model":
+		return "后台编排等待模型恢复"
 	default:
 		return "后台状态已更新"
 	}
@@ -930,6 +932,9 @@ func (s *Service) enqueueOrchestrationUpdate(
 	if status == database.AgentOrchestrationFailed {
 		kind = "orchestration_failed"
 		summary = "后台编排执行失败"
+	} else if status == database.AgentOrchestrationWaitingModel {
+		kind = "orchestration_waiting_model"
+		summary = "后台编排等待模型恢复"
 	} else if status == database.AgentOrchestrationPaused {
 		kind = "orchestration_paused"
 		summary = "后台编排已暂停"

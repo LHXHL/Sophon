@@ -73,6 +73,26 @@ func TestProjectGoalsOrDefault(t *testing.T) {
 	}
 }
 
+func TestProjectScopeAndBatchAssetsHaveNoBusinessLimit(t *testing.T) {
+	longScope := "example.com " + strings.Repeat("说明", 2500)
+	if err := validateProjectBrief(""); err != nil {
+		t.Fatalf("资产范围不应受项目目标限制影响: %v", err)
+	}
+	assets, invalid, duplicate := parseProjectBatchAssets(longScope)
+	if len(assets) != 1 || invalid != 0 || duplicate != 0 {
+		t.Fatalf("超过 4000 字符的资产范围应被接受: assets=%d invalid=%d duplicate=%d", len(assets), invalid, duplicate)
+	}
+
+	lines := make([]string, 600)
+	for index := range lines {
+		lines[index] = fmt.Sprintf("host-%d.example.com", index)
+	}
+	assets, invalid, duplicate = parseProjectBatchAssets(strings.Join(lines, "\n"))
+	if len(assets) != len(lines) || invalid != 0 || duplicate != 0 {
+		t.Fatalf("超过 500 个资产条目应被接受: assets=%d invalid=%d duplicate=%d", len(assets), invalid, duplicate)
+	}
+}
+
 func TestCreateProjectsBatchValidation(t *testing.T) {
 	db, err := database.Open(filepath.Join(t.TempDir(), "project-batch-validation.db"))
 	if err != nil {
@@ -90,17 +110,13 @@ func TestCreateProjectsBatchValidation(t *testing.T) {
 		t.Fatalf("空资产列表应返回 400，实际 %d", recorder.Code)
 	}
 
-	tooMany := make([]string, projectBatchMaxAssets+1)
-	for index := range tooMany {
-		tooMany[index] = fmt.Sprintf("host-%d.example.com", index)
-	}
 	if recorder := performProjectBatchRequest(
 		t,
 		handler,
-		projectBatchCreateRequest{Assets: strings.Join(tooMany, "\n")},
+		projectBatchCreateRequest{Assets: strings.Repeat("a", projectRequestMaxBytes+1)},
 		true,
 	); recorder.Code != http.StatusBadRequest {
-		t.Fatalf("超过 500 个资产应返回 400，实际 %d", recorder.Code)
+		t.Fatalf("超过 5 MB 的请求体应返回 400，实际 %d", recorder.Code)
 	}
 
 	if recorder := performProjectBatchRequest(

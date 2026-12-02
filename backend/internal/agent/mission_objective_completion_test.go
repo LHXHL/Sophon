@@ -69,20 +69,6 @@ func TestMissionObjectiveCompletionOnlySuppressesAutomaticFollowUps(t *testing.T
 		t.Fatalf("普通收尾不应被目标完成状态改写: %+v", decision)
 	}
 
-	before, err := service.db.ListProjectGraphNodes(ctx, "project-tools")
-	if err != nil {
-		t.Fatalf("读取攻击路径失败: %v", err)
-	}
-	if err := service.spawnFindingFollowUpIntents(ctx, "project-tools", finding); err != nil {
-		t.Fatalf("目标完成后派生检查失败: %v", err)
-	}
-	after, err := service.db.ListProjectGraphNodes(ctx, "project-tools")
-	if err != nil {
-		t.Fatalf("读取攻击路径失败: %v", err)
-	}
-	if len(after) != len(before) {
-		t.Fatalf("目标完成后不应新增后续意图: before=%d after=%d", len(before), len(after))
-	}
 }
 
 func TestMissionObjectiveCompletionRequiresExploitEvidence(t *testing.T) {
@@ -110,7 +96,7 @@ func TestMissionObjectiveCompletionRequiresExploitEvidence(t *testing.T) {
 	}
 }
 
-func TestMissionObjectiveCompletionDoesNotExposeSubagentEntryTools(t *testing.T) {
+func TestMissionObjectiveCompletionSubagentEntryToolsDependOnMode(t *testing.T) {
 	service := &Service{}
 	for _, mode := range []string{agentModeFast, agentModeDeep} {
 		ctx := context.Background()
@@ -121,8 +107,12 @@ func TestMissionObjectiveCompletionDoesNotExposeSubagentEntryTools(t *testing.T)
 			AgentMode: mode,
 		})
 		markMissionObjectiveComplete(ctx, "finding-1", "已完成")
-		if allowed, reason := service.missionToolDecision(ctx, "pent_agent_execute_hypothesis", nil); allowed {
-			t.Fatalf("%s 模式不应向主 Agent 暴露子 Agent 入口: %s", mode, reason)
+		allowed, reason := service.missionToolDecision(ctx, "pent_agent_execute_hypothesis", nil)
+		if mode == agentModeFast && allowed {
+			t.Fatalf("Fast 模式不应暴露子 Agent 入口: %s", reason)
+		}
+		if mode == agentModeDeep && !allowed {
+			t.Fatalf("协调模式应暴露子 Agent 入口: %s", reason)
 		}
 	}
 }

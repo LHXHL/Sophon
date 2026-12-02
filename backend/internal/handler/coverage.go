@@ -146,6 +146,31 @@ func (h *ProjectHandler) ListAssetWork(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"items": items, "total": len(items)})
 }
 
+func (h *ProjectHandler) ListAssetHTTPProfiles(c *gin.Context) {
+	project, ok := h.projectForRequest(c)
+	if !ok {
+		return
+	}
+	limit := clampQueryInt(c.Query("limit"), 200, 1, 500)
+	offset := clampQueryInt(c.Query("offset"), 0, 0, 1000000)
+	items, total, err := h.db.ListAssetHTTPProfiles(
+		c.Request.Context(),
+		project.ID,
+		limit,
+		offset,
+	)
+	if err != nil {
+		internalError(c, "project_http_profiles_failed", "读取 HTTP 探测结果失败")
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"items":      items,
+		"total":      total,
+		"hasMore":    offset+len(items) < total,
+		"nextOffset": offset + len(items),
+	})
+}
+
 func (h *ProjectHandler) AssetCloseout(c *gin.Context) {
 	project, ok := h.projectForRequest(c)
 	if !ok {
@@ -240,7 +265,8 @@ func (h *ProjectHandler) StopAssetWork(c *gin.Context) {
 	}
 	stoppedWorkers := 0
 	if h.assetAgentController != nil {
-		stoppedWorkers = h.assetAgentController.StopAssetWorkers(project.ID, assetID, reason)
+		stoppedWorkers = h.assetAgentController.StopAssetWorkers(project.ID, result.AssetID, reason)
+		h.assetAgentController.WakeProjectOrchestrations(project.ID)
 	}
 	detail := fmt.Sprintf(
 		"用户停止资产探测：意图 %d 个，测试假设 %d 个，Worker %d 个",
@@ -248,6 +274,9 @@ func (h *ProjectHandler) StopAssetWork(c *gin.Context) {
 		result.StoppedTests,
 		stoppedWorkers,
 	)
+	if result.AssetID != assetID {
+		detail += fmt.Sprintf("；请求入口 %s 归并至代表资产 %s", assetID, result.AssetID)
+	}
 	h.auditProjectAction(
 		c,
 		"project_asset_work.stop",
@@ -256,10 +285,11 @@ func (h *ProjectHandler) StopAssetWork(c *gin.Context) {
 		detail,
 	)
 	c.JSON(http.StatusOK, gin.H{
-		"stopped":        true,
-		"assetId":        assetID,
-		"stoppedIntents": result.StoppedIntents,
-		"stoppedTests":   result.StoppedTests,
-		"stoppedWorkers": stoppedWorkers,
+		"stopped":          true,
+		"assetId":          result.AssetID,
+		"requestedAssetId": assetID,
+		"stoppedIntents":   result.StoppedIntents,
+		"stoppedTests":     result.StoppedTests,
+		"stoppedWorkers":   stoppedWorkers,
 	})
 }

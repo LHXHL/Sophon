@@ -271,6 +271,18 @@ func TestDeleteConversationRemovesToolJobs(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("创建 Job 失败: %v", err)
 	}
+	if _, err := db.ExecContext(
+		ctx,
+		`INSERT INTO agent_runs (
+			id, conversation_id, status, started_at, updated_at
+		) VALUES (?, ?, 'completed', ?, ?)`,
+		"run-job-delete",
+		"conv-job-delete",
+		now.Unix(),
+		now.Unix(),
+	); err != nil {
+		t.Fatalf("创建 Agent Run 失败: %v", err)
+	}
 	if deleted, err := db.DeleteConversations(ctx, []string{"conv-job-delete"}, "user-1"); err != nil || deleted != 1 {
 		t.Fatalf("删除会话失败: deleted=%d err=%v", deleted, err)
 	}
@@ -284,5 +296,15 @@ func TestDeleteConversationRemovesToolJobs(t *testing.T) {
 	}
 	if count != 0 {
 		t.Fatalf("删除会话后 Job 残留: %d", count)
+	}
+	if err := db.QueryRowContext(
+		ctx,
+		`SELECT COUNT(*) FROM agent_runs WHERE conversation_id = ?`,
+		"conv-job-delete",
+	).Scan(&count); err != nil {
+		t.Fatalf("查询 Agent Run 失败: %v", err)
+	}
+	if count != 0 {
+		t.Fatalf("删除会话后 Agent Run 残留: %d", count)
 	}
 }

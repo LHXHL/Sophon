@@ -18,6 +18,7 @@ type projectIDKey struct{}
 type runIDKey struct{}
 type runModeKey struct{}
 type authorizedScopesKey struct{}
+type workProfileKey struct{}
 type subagentKey struct{}
 type progressKey struct{}
 type zhiziStateKey struct{}
@@ -129,6 +130,19 @@ type SubagentInfo struct {
 	MCPScope []string
 }
 
+type WorkProfileInfo struct {
+	ID             string
+	Version        int
+	SurfaceKind    string
+	ResourceClass  string
+	CoverageSchema string
+	EvidenceSchema string
+	ToolPolicy     string
+	PlannerHint    string
+	WorkerHint     string
+	Enabled        bool
+}
+
 func WithSubagent(ctx context.Context, info SubagentInfo) context.Context {
 	info.AllowedSkills = append([]string(nil), info.AllowedSkills...)
 	info.RequiredSkills = append([]string(nil), info.RequiredSkills...)
@@ -139,6 +153,15 @@ func WithSubagent(ctx context.Context, info SubagentInfo) context.Context {
 func Subagent(ctx context.Context) (SubagentInfo, bool) {
 	info, ok := ctx.Value(subagentKey{}).(SubagentInfo)
 	return info, ok
+}
+
+func WithWorkProfile(ctx context.Context, info WorkProfileInfo) context.Context {
+	return context.WithValue(ctx, workProfileKey{}, info)
+}
+
+func WorkProfile(ctx context.Context) (WorkProfileInfo, bool) {
+	info, ok := ctx.Value(workProfileKey{}).(WorkProfileInfo)
+	return info, ok && info.Enabled && strings.TrimSpace(info.ID) != ""
 }
 
 func WithProgress(ctx context.Context, fn ProgressFunc) context.Context {

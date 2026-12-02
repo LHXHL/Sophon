@@ -370,6 +370,12 @@ Sophon 仅允许用于本公司、本组织拥有或明确控制的系统，以�
   - 重构项目报告导出：报告先生成 Markdown，再渲染为带 Sophon 品牌、目录、授权与免责声明、严重程度图表和分页样式的 PDF
   - 报告导出包同时包含 Markdown、PDF、`assets.csv`、`vulnerabilities.csv` 和清单文件；报告仅包含已确认漏洞
   - 漏洞复现步骤支持上传图片并内联到 PDF，补充 Chromium 与 Noto CJK 字体依赖
+- 20261202:
+  - 统一主 Agent 权限：Fast 不提供 Planner/Worker 与编排控制，保留本地和远端执行能力；协调模式关闭本地执行，开放项目接口、MCP、情报搜索、Skill/Artifact、智子及 Planner/Worker
+  - Planner 新增 `read_skill`、`intel_search`、`internet_search` 只读能力
+  - 新增对话框资产确定性入库：模型调用前解析全部授权资产，保留完整 URL，自动去重，模型失败时资产也不会丢失
+  - 移除项目资产范围 4000 字符、批量创建 500 条目和 Agent 单次写入 20 个资产的限制，项目创建与编辑统一使用 5 MB 请求体保护
+  - Word 报告改为与 PDF 使用同一份 Markdown 和报告结构，支持目录、统计图、等级配色、表格、复现图片及可编辑内容
 
 ## 许可证
 
@@ -729,6 +735,12 @@ This statement is not legal advice and does not replace a formal authorization d
   - Reworked project report export: reports are generated as Markdown and rendered to PDF with Sophon branding, a table of contents, authorization disclaimer, severity chart, and pagination styling.
   - Report packages now include Markdown, PDF, `assets.csv`, `vulnerabilities.csv`, and a manifest; findings are limited to confirmed vulnerabilities.
   - Vulnerability reproduction steps now support uploaded images in the PDF, with Chromium and Noto CJK font dependencies added to installation.
+- 20261202:
+  - Unified Main Agent permissions: Fast hides Planner/Worker and orchestration control while retaining local and remote execution; Coordinated disables local execution while exposing project APIs, MCP, intelligence search, skills/artifacts, Zhizi, Planner, and Workers.
+  - Added read-only `read_skill`, `intel_search`, and `internet_search` capabilities to Planner.
+  - Added deterministic asset ingestion from chat messages before model invocation, preserving full URLs, deduplicating assets, and retaining them even when model calls fail.
+  - Removed the 4,000-character project scope limit, 500-entry batch limit, and 20-asset Agent write limit; project create/update requests now use a unified 5 MB body limit.
+  - Word reports now use the same Markdown and report structure as PDF, including TOC, charts, severity colors, tables, reproduction images, and editable content.
 
 ## License
 

@@ -127,6 +127,25 @@ func (db *DB) ListProjectAssetOverview(
 	if err := rows.Err(); err != nil {
 		return nil, 0, err
 	}
+	groups, err := db.projectAssetWorkGroups(ctx, projectID, ownerUserID)
+	if err != nil {
+		return nil, 0, err
+	}
+	existingWork, err := db.listProjectAssetWorkRows(ctx, projectID, ownerUserID)
+	if err != nil {
+		return nil, 0, err
+	}
+	groupWork := projectAssetWorkViewMap(groups, existingWork)
+	for index := range items {
+		work, ok := groupWork[items[index].ID]
+		if !ok {
+			continue
+		}
+		items[index].AuthorizationState = work.AuthorizationState
+		items[index].WorkState = work.WorkState
+		items[index].Priority = work.Priority
+		items[index].StateReason = work.StateReason
+	}
 	coverage, err := db.ProjectCoverage(ctx, projectID, ownerUserID)
 	if err != nil {
 		return nil, 0, err

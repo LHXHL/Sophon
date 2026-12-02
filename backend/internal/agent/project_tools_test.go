@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -15,6 +16,33 @@ import (
 	"sophon/internal/database"
 	"sophon/internal/execctx"
 )
+
+func TestJSONToolWithoutParamsUsesObjectSchema(t *testing.T) {
+	info, err := (&jsonTool{name: "planner_todo_list"}).Info(context.Background())
+	if err != nil {
+		t.Fatalf("读取工具定义失败: %v", err)
+	}
+	if info.ParamsOneOf == nil {
+		t.Fatal("无参工具也必须提供 object 参数 Schema")
+	}
+	raw, err := info.ParamsOneOf.ToJSONSchema()
+	if err != nil {
+		t.Fatalf("生成参数 Schema 失败: %v", err)
+	}
+	encoded, err := json.Marshal(raw)
+	if err != nil {
+		t.Fatalf("编码参数 Schema 失败: %v", err)
+	}
+	var payload struct {
+		Type string `json:"type"`
+	}
+	if err := json.Unmarshal(encoded, &payload); err != nil {
+		t.Fatalf("解析参数 Schema 失败: %v", err)
+	}
+	if payload.Type != "object" {
+		t.Fatalf("无参工具参数必须是 object，实际 %q: %s", payload.Type, encoded)
+	}
+}
 
 func openProjectToolService(t *testing.T, withProject bool) (*Service, context.Context) {
 	t.Helper()
@@ -197,6 +225,7 @@ func TestNewServiceRegistersProjectTools(t *testing.T) {
 		"project_record_audit",
 		"project_record_fact",
 		"project_insert_assets",
+		"project_record_http_profiles",
 		"project_report_finding",
 		"project_record_test",
 		"project_plan_hypotheses",
@@ -700,6 +729,7 @@ func TestProjectAssetToolDedup(t *testing.T) {
 		"assets_json": `[
 			{"name":"主站","kind":"url","value":"https://a.com"},
 			{"name":"重复","kind":"url","value":"https://a.com"},
+				{"name":"默认端口重复","kind":"url","value":"https://a.com:443"},
 			{"kind":"domain","value":"a.com"}
 		]`,
 	}
@@ -707,14 +737,14 @@ func TestProjectAssetToolDedup(t *testing.T) {
 	if err != nil {
 		t.Fatalf("写入资产失败: %v", err)
 	}
-	if !strings.Contains(out, "共写入 2 个资产，跳过 1 个") {
+	if !strings.Contains(out, "共写入 2 个资产，跳过 2 个重复") {
 		t.Fatalf("首次写入结果异常: %q", out)
 	}
 	out, err = invokeProjectTool(t, service, ctx, "project_insert_assets", args)
 	if err != nil {
 		t.Fatalf("重复写入失败: %v", err)
 	}
-	if !strings.Contains(out, "共写入 0 个资产，跳过 3 个") {
+	if !strings.Contains(out, "共写入 0 个资产，跳过 4 个重复") {
 		t.Fatalf("重复资产应全部跳过: %q", out)
 	}
 	out, err = invokeProjectTool(t, service, ctx, "project_list_assets", map[string]interface{}{})
@@ -723,44 +753,190 @@ func TestProjectAssetToolDedup(t *testing.T) {
 	}
 }
 
+func TestProjectAssetToolHasNoBatchCountLimit(t *testing.T) {
+	service, ctx := openProjectToolService(t, true)
+	items := make([]map[string]string, 0, 25)
+	for index := 0; index < 25; index++ {
+		items = append(items, map[string]string{
+			"name":  fmt.Sprintf("资产 %d", index),
+			"kind":  "url",
+			"value": fmt.Sprintf("https://asset-%d.a.com/path/%d", index, index),
+		})
+	}
+	raw, err := json.Marshal(items)
+	if err != nil {
+		t.Fatalf("编码资产失败: %v", err)
+	}
+	out, err := invokeProjectTool(t, service, ctx, "project_insert_assets", map[string]interface{}{
+		"assets_json": string(raw),
+	})
+	if err != nil {
+		t.Fatalf("批量写入资产失败: %v", err)
+	}
+	if !strings.Contains(out, "共写入 25 个资产") {
+		t.Fatalf("资产批量写入仍存在数量限制: %q", out)
+	}
+}
+
+func TestProjectAssetToolRejectsOutOfScopeAsset(t *testing.T) {
+	service, ctx := openProjectToolService(t, true)
+	project, err := service.db.GetProject(ctx, "project-tools", "user-1")
+	if err != nil {
+		t.Fatalf("读取项目失败: %v", err)
+	}
+	project.Scope = "a.com"
+	if err := service.db.UpdateProject(ctx, *project); err != nil {
+		t.Fatalf("更新项目范围失败: %v", err)
+	}
+	_, err = invokeProjectTool(t, service, ctx, "project_insert_assets", map[string]interface{}{
+		"assets_json": `[{"name":"越界","kind":"url","value":"https://b.example.net/"}]`,
+	})
+	if err == nil || !strings.Contains(err.Error(), "不在当前项目授权范围内") {
+		t.Fatalf("越界资产应被拒绝: %v", err)
+	}
+	assets, err := service.db.ListProjectAssets(ctx, "project-tools", "user-1")
+	if err != nil {
+		t.Fatalf("读取项目资产失败: %v", err)
+	}
+	if len(assets) != 0 {
+		t.Fatalf("越界资产不应写入: %+v", assets)
+	}
+}
+
+func TestProjectRecordHTTPProfilesCalculatesFingerprintAndDuplicate(t *testing.T) {
+	service, ctx := openProjectToolService(t, true)
+	for _, item := range []database.Asset{
+		{
+			ID: "asset-http-a", ProjectID: "project-tools", OwnerUserID: "user-1",
+			Name: "入口 A", Kind: "url", Value: "https://http-profile.example/a",
+			Status: "active", Source: database.AssetSourceManual, Criticality: "medium",
+			CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
+		},
+		{
+			ID: "asset-http-b", ProjectID: "project-tools", OwnerUserID: "user-1",
+			Name: "入口 B", Kind: "url", Value: "https://http-profile.example/b",
+			Status: "active", Source: database.AssetSourceManual, Criticality: "medium",
+			CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
+		},
+	} {
+		if err := service.db.CreateAsset(ctx, item); err != nil {
+			t.Fatalf("创建资产失败: %v", err)
+		}
+	}
+	pendingBefore, err := service.db.ListAssetsNeedingHTTPTriage(ctx, "project-tools", "user-1", 10)
+	if err != nil || len(pendingBefore) != 2 {
+		t.Fatalf("Triage 待探测资产错误: %+v err=%v", pendingBefore, err)
+	}
+	evidenceRef := completedToolRef(t, service, ctx, "httpx")
+	out, err := invokeProjectTool(t, service, ctx, "project_record_http_profiles", map[string]interface{}{
+		"profiles_json": fmt.Sprintf(`[
+				{"asset_id":"asset-http-a","final_url":"https://http-profile.example/a","status_code":200,"title":"业务系统","body_length":1024,"body_hash":"same-body","server":"nginx","evidence_refs":["%s"]},
+			{"asset_id":"asset-http-b","final_url":"https://http-profile.example/b","status_code":200,"title":"业务系统","body_length":1024,"body_hash":"same-body","server":"nginx","evidence_refs":["%s"]}
+		]`, evidenceRef, evidenceRef),
+	})
+	if err != nil || !strings.Contains(out, "ready=2") || !strings.Contains(out, "duplicate=1") {
+		t.Fatalf("HTTP Profile 写回失败: %q err=%v", out, err)
+	}
+	first, err := service.db.GetAssetHTTPProfile(ctx, "project-tools", "asset-http-a")
+	if err != nil || first == nil || first.Fingerprint == "" || first.DuplicateOfAsset != "" {
+		t.Fatalf("首个 Profile 异常: %+v err=%v", first, err)
+	}
+	second, err := service.db.GetAssetHTTPProfile(ctx, "project-tools", "asset-http-b")
+	if err != nil || second == nil || second.Fingerprint != first.Fingerprint ||
+		second.DuplicateOfAsset != "asset-http-a" {
+		t.Fatalf("重复 Profile 未关联代表资产: %+v err=%v", second, err)
+	}
+	work, err := service.db.ListProjectAssetWork(ctx, "project-tools", "user-1")
+	if err != nil || len(work) != 1 || work[0].AssetID != "asset-http-a" {
+		t.Fatalf("同一 Host 应只生成一个站点工作项: %+v err=%v", work, err)
+	}
+	pendingAfter, err := service.db.ListAssetsNeedingHTTPTriage(ctx, "project-tools", "user-1", 10)
+	if err != nil || len(pendingAfter) != 0 {
+		t.Fatalf("已探测资产不应继续进入 Triage: %+v err=%v", pendingAfter, err)
+	}
+	var auditCount int
+	if err := service.db.QueryRowContext(
+		ctx,
+		`SELECT COUNT(*) FROM audit_logs WHERE action = 'asset_http.triage' AND resource_id = 'project-tools'`,
+	).Scan(&auditCount); err != nil || auditCount != 1 {
+		t.Fatalf("HTTP Triage 审计未写入: count=%d err=%v", auditCount, err)
+	}
+}
+
+func TestProjectRecordHTTPProfilesRejectsCrossHostFinalURL(t *testing.T) {
+	service, ctx := openProjectToolService(t, true)
+	if err := service.db.CreateAsset(ctx, database.Asset{
+		ID: "asset-http-out-of-scope", ProjectID: "project-tools", OwnerUserID: "user-1",
+		Name: "授权入口", Kind: "url", Value: "https://authorized.example/a",
+		Status: "active", Source: database.AssetSourceManual, Criticality: "medium",
+		CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("创建资产失败: %v", err)
+	}
+	evidenceRef := completedToolRef(t, service, ctx, "httpx")
+	out, err := invokeProjectTool(t, service, ctx, "project_record_http_profiles", map[string]interface{}{
+		"profiles_json": fmt.Sprintf(`[{
+			"asset_id":"asset-http-out-of-scope",
+			"final_url":"https://outside.example/redirected",
+			"status_code":200,
+			"title":"越界页面",
+			"body_length":100,
+			"body_hash":"outside",
+			"evidence_refs":["%s"]
+		}]`, evidenceRef),
+	})
+	if err != nil || !strings.Contains(out, "invalid=1") {
+		t.Fatalf("跨 Host Profile 应被拒绝: out=%q err=%v", out, err)
+	}
+	profiles, _, err := service.db.ListAssetHTTPProfiles(ctx, "project-tools", 10, 0)
+	if err != nil {
+		t.Fatalf("读取 HTTP Profile 失败: %v", err)
+	}
+	for _, profile := range profiles {
+		if profile.AssetID == "asset-http-out-of-scope" {
+			t.Fatalf("跨 Host Profile 不应写入: %+v", profile)
+		}
+	}
+}
+
 func TestProjectAssetToolRejectsUnsupportedKinds(t *testing.T) {
 	service, ctx := openProjectToolService(t, true)
-	_, err := invokeProjectTool(t, service, ctx, "project_insert_assets", map[string]interface{}{
+	out, err := invokeProjectTool(t, service, ctx, "project_insert_assets", map[string]interface{}{
 		"assets_json": `[
 			{"name":"合法项","kind":"url","value":"https://a.com"},
 				{"name":"非法项","kind":"endpoint","value":"https://b.com"},
 				{"name":"端口项","kind":"port","value":"443"}
 		]`,
 	})
-	if err == nil || !strings.Contains(err.Error(), "只能是 domain/ip/url/source") {
-		t.Fatalf("非标准资产类型应被拒绝: %v", err)
+	if err != nil || !strings.Contains(out, "跳过 0 个重复、2 个无效") {
+		t.Fatalf("非标准资产类型应逐项跳过: out=%q err=%v", out, err)
 	}
 	assets, err := service.db.ListProjectAssets(ctx, "project-tools", "user-1")
 	if err != nil {
 		t.Fatalf("读取项目资产失败: %v", err)
 	}
-	if len(assets) != 0 {
-		t.Fatalf("批次含非法类型时不应部分写入: %+v", assets)
+	if len(assets) != 1 || assets[0].Value != "https://a.com" {
+		t.Fatalf("合法资产应正常写入: %+v", assets)
 	}
 }
 
 func TestProjectAssetToolRejectsLegacyHostKind(t *testing.T) {
 	service, ctx := openProjectToolService(t, true)
-	_, err := invokeProjectTool(t, service, ctx, "project_insert_assets", map[string]interface{}{
+	out, err := invokeProjectTool(t, service, ctx, "project_insert_assets", map[string]interface{}{
 		"assets_json": `[
 			{"name":"主机","kind":"host","value":"app.internal"},
 			{"name":"源码包","kind":"source","value":"seeyon20250422"}
 		]`,
 	})
-	if err == nil || !strings.Contains(err.Error(), "只能是 domain/ip/url/source") {
-		t.Fatalf("host 类型应被拒绝: %v", err)
+	if err != nil || !strings.Contains(out, "跳过 0 个重复、1 个无效") {
+		t.Fatalf("host 类型应被逐项跳过: out=%q err=%v", out, err)
 	}
 	assets, err := service.db.ListProjectAssets(ctx, "project-tools", "user-1")
 	if err != nil {
 		t.Fatalf("读取项目资产失败: %v", err)
 	}
-	if len(assets) != 0 {
-		t.Fatalf("批次含非法类型时不应部分写入: %+v", assets)
+	if len(assets) != 1 || assets[0].Kind != "source" {
+		t.Fatalf("合法 source 资产应正常写入: %+v", assets)
 	}
 }
 

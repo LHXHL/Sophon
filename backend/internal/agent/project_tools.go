@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -18,6 +20,7 @@ import (
 	"sophon/internal/database"
 	"sophon/internal/execctx"
 	"sophon/internal/vulnerabilityfmt"
+	"sophon/internal/workprofile"
 )
 
 const (
@@ -59,10 +62,14 @@ type jsonTool struct {
 }
 
 func (t *jsonTool) Info(_ context.Context) (*schema.ToolInfo, error) {
+	params := t.params
+	if params == nil {
+		params = map[string]*schema.ParameterInfo{}
+	}
 	return &schema.ToolInfo{
 		Name:        t.name,
 		Desc:        t.desc,
-		ParamsOneOf: schema.NewParamsOneOfByParams(t.params),
+		ParamsOneOf: schema.NewParamsOneOfByParams(params),
 	}, nil
 }
 
@@ -126,6 +133,7 @@ func newProjectTools(service *Service) []tool.BaseTool {
 		service.recordFactTool(),
 		service.recordAuditTool(),
 		service.insertAssetsTool(),
+		service.recordHTTPProfilesTool(),
 		service.reportFindingTool(),
 		service.nextTargetsTool(),
 		service.nextAssetsTool(),
@@ -133,6 +141,7 @@ func newProjectTools(service *Service) []tool.BaseTool {
 		service.planHypothesesTool(),
 		service.startHypothesisTool(),
 		service.completeHypothesisTool(),
+		service.recheckHypothesisTool(),
 		service.recordTestResultTool(),
 		service.upsertMemoryEntityTool(),
 		service.linkMemoryEntitiesTool(),
@@ -157,7 +166,7 @@ func newProjectTools(service *Service) []tool.BaseTool {
 func (s *Service) addGoalTool() tool.BaseTool {
 	return &jsonTool{
 		name: "project_add_goal",
-		desc: "给当前任务新增一个最终可验证 Goal，并唤醒 Planner 重新规划。Goal 是最终成果，不是攻击步骤。",
+		desc: "给当前任务新增一个要达成的最终可验证 Goal，并唤醒 Planner 继续规划。只在用户表达了新的最终结果时使用；临时查证、一次性验证或执行某个具体动作不要登记为 Goal。",
 		params: map[string]*schema.ParameterInfo{
 			"title":    stringParam("Goal 标题", true),
 			"detail":   stringParam("Goal 的成功标准和补充说明"),
@@ -781,6 +790,7 @@ func (s *Service) recordTestResultTool() tool.BaseTool {
 			evidence := truncateProjectText(request.Evidence, projectToolLongText)
 			evidenceRefs := append([]string(nil), request.EvidenceRefs...)
 			stateReason := strings.TrimSpace(request.StateReason)
+			findingID := strings.TrimSpace(request.FindingID)
 			switch status {
 			case "tested_clean":
 				if result == "" || (evidence == "" && len(evidenceRefs) == 0) {
@@ -791,15 +801,29 @@ func (s *Service) recordTestResultTool() tool.BaseTool {
 					return "", fmt.Errorf("suspicious 必须提供测试结论")
 				}
 			case "confirmed":
-				if strings.TrimSpace(request.FindingID) == "" {
+				if strings.TrimSpace(findingID) == "" {
 					return "", fmt.Errorf("confirmed 测试必须关联 finding_id")
 				}
 				if evidence == "" && len(evidenceRefs) == 0 {
 					return "", fmt.Errorf("confirmed 测试必须提供证据")
 				}
-				if _, err := s.validateProjectFindingID(ctx, projectID, userID, request.FindingID); err != nil {
+				expectedHypothesisID := ""
+				if info, ok := execctx.Subagent(ctx); ok &&
+					strings.EqualFold(strings.TrimSpace(info.Kind), "worker") {
+					expectedHypothesisID = strings.TrimSpace(info.HypothesisID)
+				}
+				resolvedFindingID, _, err := s.validateProjectFindingOrDraftReference(
+					ctx,
+					projectID,
+					userID,
+					findingID,
+					assetID,
+					expectedHypothesisID,
+				)
+				if err != nil {
 					return "", err
 				}
+				findingID = resolvedFindingID
 				if err := s.validateProjectIntentID(ctx, projectID, request.IntentID); err != nil {
 					return "", err
 				}
@@ -829,7 +853,6 @@ func (s *Service) recordTestResultTool() tool.BaseTool {
 			}
 			technique := truncateProjectText(request.Technique, projectToolShortText)
 			intentID := strings.TrimSpace(request.IntentID)
-			findingID := strings.TrimSpace(request.FindingID)
 			updatedAt := time.Now().UTC()
 			var saved *database.ProjectTestResult
 			if info, ok := execctx.Subagent(ctx); ok &&
@@ -862,6 +885,9 @@ func (s *Service) recordTestResultTool() tool.BaseTool {
 					current.IntentID = intentID
 				}
 				current.UpdatedAt = updatedAt
+				if err := s.ensureWorkProfileForIntent(ctx, userID, projectID, current); err != nil {
+					return "", err
+				}
 				saved, err = s.db.UpsertProjectTestResult(ctx, *current)
 			} else {
 				active, activeErr := s.db.ListActiveProjectHypotheses(ctx, projectID)
@@ -881,7 +907,7 @@ func (s *Service) recordTestResultTool() tool.BaseTool {
 						active[index].ID,
 					)
 				}
-				saved, err = s.db.UpsertProjectTestResult(ctx, database.ProjectTestResult{
+				item := database.ProjectTestResult{
 					ProjectID:            projectID,
 					AssetID:              assetID,
 					Dimension:            dimension,
@@ -897,7 +923,11 @@ func (s *Service) recordTestResultTool() tool.BaseTool {
 					OriginConversationID: execctx.ConversationID(ctx),
 					OriginRunID:          execctx.RunID(ctx),
 					CreatedAt:            updatedAt,
-				})
+				}
+				if err := s.ensureWorkProfileForIntent(ctx, userID, projectID, &item); err != nil {
+					return "", err
+				}
+				saved, err = s.db.UpsertProjectTestResult(ctx, item)
 			}
 			if err != nil {
 				return "", fmt.Errorf("记录测试结果失败: %w", err)
@@ -963,12 +993,15 @@ func (s *Service) allowAssetlessSourceAudit(
 	if s == nil || s.db == nil || currentAssetID(ctx) != "" {
 		return false, nil
 	}
-	assets, err := s.db.ListProjectAssets(ctx, projectID, userID)
-	if err != nil {
-		return false, fmt.Errorf("读取项目资产失败: %w", err)
-	}
-	if len(assets) > 0 {
-		return false, nil
+	if execution, ok := missionExecutionFromContext(ctx); ok {
+		phase := strings.ToLower(strings.TrimSpace(execution.Phase))
+		if len(normalizeUniqueStrings(execution.Plan.SourceRoots)) > 0 ||
+			len(normalizeUniqueStrings(execution.Plan.AppArtifacts)) > 0 {
+			return true, nil
+		}
+		if phase == missionPhaseSourceAudit || phase == missionPhaseAppStatic {
+			return true, nil
+		}
 	}
 	attachments, err := s.db.ListRecentProjectAttachments(ctx, projectID, userID, 1)
 	if err != nil {
@@ -1777,7 +1810,7 @@ func (s *Service) listEvidenceGapsTool() tool.BaseTool {
 func (s *Service) recordFactTool() tool.BaseTool {
 	return &jsonTool{
 		name: "project_record_fact",
-		desc: "把已确认的环境认知、攻击链上下文或否定结论按稳定 category/slug key 幂等写入；禁止写 test_result 和 finding，测试用 project_record_test，漏洞用 project_report_finding。",
+		desc: "把已确认的环境认知、攻击链上下文或否定结论按稳定 category/slug key 幂等写入；用户新增或修改允许/禁止约束时使用 memory_kind=constraint，key 写 constraint/allow/<slug> 或 constraint/deny/<slug>，body 写清生效范围。禁止写 test_result 和 finding，测试用 project_record_test，漏洞用 project_report_finding。",
 		params: map[string]*schema.ParameterInfo{
 			"asset_id":     stringParam("所属资产 id；留空时使用当前对话绑定资产"),
 			"intent_id":    stringParam("产生本事实的 intent id，用于建立探索链路"),
@@ -1790,7 +1823,7 @@ func (s *Service) recordFactTool() tool.BaseTool {
 			"confidence":   integerParam("置信度 0-100，默认 80"),
 			"value":        stringParam("兼容旧调用；summary 为空时作为摘要"),
 			"supersedes":   stringParam("可选：本次事实取代的旧事实 key，将旧记忆标记为失效"),
-			"memory_kind":  stringParam("记忆类型：scope/credential/asset/finding/topology/constraint/general"),
+			"memory_kind":  stringParam("记忆类型：scope/credential/asset/finding/topology/constraint/general；约束使用 constraint"),
 			"priority":     integerParam("记忆优先级 0-100"),
 			"pinned":       stringParam("是否固定注入，true/false"),
 			"observed_at":  integerParam("观测时间 Unix 秒，可选"),
@@ -1830,12 +1863,37 @@ func (s *Service) recordFactTool() tool.BaseTool {
 			if err != nil {
 				return "", err
 			}
+			subagentInfo, hasSubagent := execctx.Subagent(ctx)
+			isWorker := hasSubagent &&
+				strings.EqualFold(strings.TrimSpace(subagentInfo.Kind), "worker")
 			assetID := strings.TrimSpace(request.AssetID)
 			if assetID == "" {
 				assetID = currentAssetID(ctx)
 			}
 			if assetID == "" {
 				assetID = assetIDFromFactRelation(request.Relation)
+			}
+			var workerHypothesis *database.ProjectTestResult
+			if isWorker {
+				hypothesisID := strings.TrimSpace(subagentInfo.HypothesisID)
+				if hypothesisID == "" {
+					return "", fmt.Errorf("Worker 写入事实时缺少测试假设上下文")
+				}
+				workerHypothesis, err = s.db.GetProjectTestResultByID(ctx, projectID, hypothesisID)
+				if err != nil {
+					return "", fmt.Errorf("读取 Worker 当前测试假设失败: %w", err)
+				}
+				if workerHypothesis == nil {
+					return "", fmt.Errorf("Worker 当前测试假设不存在")
+				}
+				if database.IsProjectTestResultTerminal(workerHypothesis.Status) {
+					return "", fmt.Errorf("Worker 当前测试假设已经结束，不能再写入事实")
+				}
+				if assetID == "" {
+					assetID = strings.TrimSpace(workerHypothesis.AssetID)
+				} else if assetID != strings.TrimSpace(workerHypothesis.AssetID) {
+					return "", fmt.Errorf("Worker 只能为当前假设所属资产写入事实")
+				}
 			}
 			if assetID != "" {
 				assetID, err = s.validateProjectAsset(ctx, projectID, userID, assetID)
@@ -1847,6 +1905,14 @@ func (s *Service) recordFactTool() tool.BaseTool {
 				return "", err
 			}
 			intentID := strings.TrimSpace(request.IntentID)
+			if isWorker {
+				workerIntentID := strings.TrimSpace(workerHypothesis.IntentID)
+				if intentID == "" {
+					intentID = workerIntentID
+				} else if intentID != workerIntentID {
+					return "", fmt.Errorf("Worker 只能关联当前测试假设对应的 intent")
+				}
+			}
 			intentWarning := ""
 			if intentID != "" {
 				intentNode, loadErr := s.db.GetProjectGraphNode(ctx, intentID, projectID)
@@ -1903,6 +1969,37 @@ func (s *Service) recordFactTool() tool.BaseTool {
 			if confidence > 100 {
 				confidence = 100
 			}
+			isDependencyFact, err := s.db.ProjectFactKeyUsedByAuditDAG(ctx, projectID, key)
+			if err != nil {
+				return "", fmt.Errorf("读取审计依赖约束失败: %w", err)
+			}
+			if isDependencyFact {
+				if strings.TrimSpace(request.Evidence) == "" {
+					return "", fmt.Errorf("审计依赖 Fact 必须提供 evidence")
+				}
+				if confidence < minAuditDependencyFactConfidence {
+					return "", fmt.Errorf(
+						"审计依赖 Fact 置信度不能低于 %d",
+						minAuditDependencyFactConfidence,
+					)
+				}
+				if intentID == "" {
+					return "", fmt.Errorf("审计依赖 Fact 必须关联产出它的 intent_id")
+				}
+				produced, err := s.db.ProjectIntentProducesFactKey(
+					ctx,
+					projectID,
+					assetID,
+					intentID,
+					key,
+				)
+				if err != nil {
+					return "", fmt.Errorf("校验审计依赖 Fact 产出关系失败: %w", err)
+				}
+				if !produced {
+					return "", fmt.Errorf("当前 intent 未声明产出审计依赖 Fact %s", key)
+				}
+			}
 			now := time.Now().UTC()
 			priority := int(request.Priority)
 			if priority <= 0 {
@@ -1943,7 +2040,7 @@ func (s *Service) recordFactTool() tool.BaseTool {
 					return "", &factConclusionConflictError{Fact: conflict, Key: key}
 				}
 			}
-			decision, err := s.consolidateFact(ctx, projectID, database.ProjectFact{
+			factInput := database.ProjectFact{
 				ID:        randomID(),
 				ProjectID: projectID,
 				AssetID:   assetID,
@@ -1972,7 +2069,13 @@ func (s *Service) recordFactTool() tool.BaseTool {
 				ObjectKey:   strings.TrimSpace(request.ObjectKey),
 				CreatedAt:   now,
 				UpdatedAt:   now,
-			})
+			}
+			var decision memoryDecision
+			if isDependencyFact {
+				decision, err = s.consolidateFactExactKey(ctx, projectID, factInput)
+			} else {
+				decision, err = s.consolidateFact(ctx, projectID, factInput)
+			}
 			if err != nil {
 				return "", fmt.Errorf("写入项目事实失败: %w", err)
 			}
@@ -1984,6 +2087,40 @@ func (s *Service) recordFactTool() tool.BaseTool {
 			saved := decision.Fact
 			if saved == nil {
 				return "", fmt.Errorf("写入项目事实失败: 结果为空")
+			}
+			if intentID != "" &&
+				(isDependencyFact || strings.HasSuffix(strings.ToLower(key), "/inventory")) {
+				if _, err := s.db.AppendProjectHypothesisProducedFacts(
+					ctx,
+					projectID,
+					assetID,
+					intentID,
+					[]string{key},
+				); err != nil {
+					return "", fmt.Errorf("登记审计 Fact 生产者声明失败: %w", err)
+				}
+			}
+			releasedAuditTasks, releaseErr := s.releaseDependentAuditHypotheses(
+				ctx,
+				projectID,
+				*saved,
+			)
+			if releaseErr != nil {
+				return "", fmt.Errorf("解锁审计依赖任务失败: %w", releaseErr)
+			}
+			if len(releasedAuditTasks) > 0 {
+				conversationIDs := map[string]bool{
+					execctx.ConversationID(ctx): true,
+				}
+				for _, release := range releasedAuditTasks {
+					conversationIDs[strings.TrimSpace(release.OriginConversationID)] = true
+				}
+				for conversationID := range conversationIDs {
+					if conversationID == "" {
+						continue
+					}
+					s.wakeAuditReleaseConversation(ctx, conversationID, projectID)
+				}
 			}
 			reuseTasks := 0
 			if campaignID, campaignErr := s.resolveCampaignID(ctx, ""); campaignErr == nil && campaignID != "" {
@@ -2013,6 +2150,9 @@ func (s *Service) recordFactTool() tool.BaseTool {
 			}
 			if autoSupersededKey != "" {
 				message += fmt.Sprintf("；已自动失效被本次证据否定的关联事实 %s", autoSupersededKey)
+			}
+			if len(releasedAuditTasks) > 0 {
+				message += fmt.Sprintf("；已解锁 %d 个依赖此事实的审计任务", len(releasedAuditTasks))
 			}
 			message += intentWarning
 			if intentID != "" {
@@ -2126,6 +2266,161 @@ func (s *Service) listAssetsTool() tool.BaseTool {
 	}
 }
 
+func (s *Service) recordHTTPProfilesTool() tool.BaseTool {
+	return &jsonTool{
+		name: "project_record_http_profiles",
+		desc: "批量写回 httpx HTTP Triage 结果并计算页面指纹。只保存标题、状态码、长度、摘要和错误，不保存 Cookie、Token 或完整响应正文。",
+		params: map[string]*schema.ParameterInfo{
+			"profiles_json": stringParam(
+				`JSON 数组，例如 [{"asset_id":"asset-1","final_url":"https://a.com","status_code":200,"title":"登录后台","body_length":1234,"body_hash":"...","server":"nginx","evidence_refs":["tool:exec-1"]}]；evidence_refs 必须引用真实完成的 httpx 工具执行`,
+				true,
+			),
+		},
+		run: func(ctx context.Context, raw string) (string, error) {
+			var request struct {
+				ProfilesJSON string `json:"profiles_json"`
+			}
+			if err := decodeToolArgs(raw, &request); err != nil {
+				return "", err
+			}
+			type profileInput struct {
+				AssetID          string   `json:"asset_id"`
+				InputURL         string   `json:"input_url"`
+				FinalURL         string   `json:"final_url"`
+				StatusCode       flexInt  `json:"status_code"`
+				Title            string   `json:"title"`
+				BodyLength       flexInt  `json:"body_length"`
+				BodyHash         string   `json:"body_hash"`
+				EvidenceRefs     []string `json:"evidence_refs"`
+				Server           string   `json:"server"`
+				ContentType      string   `json:"content_type"`
+				RedirectLocation string   `json:"redirect_location"`
+				Error            string   `json:"error"`
+			}
+			var inputs []profileInput
+			if err := json.Unmarshal([]byte(strings.TrimSpace(request.ProfilesJSON)), &inputs); err != nil {
+				return "", fmt.Errorf("profiles_json 解析失败: %w", err)
+			}
+			if len(inputs) == 0 || len(inputs) > 200 {
+				return "", fmt.Errorf("单次必须写回 1-200 条 HTTP Profile")
+			}
+			_, userID, projectID, err := s.currentProject(ctx)
+			if err != nil {
+				return "", err
+			}
+			ready := 0
+			failed := 0
+			invalid := 0
+			duplicates := 0
+			processedAssets := make([]string, 0, len(inputs))
+			for _, input := range inputs {
+				assetID := strings.TrimSpace(input.AssetID)
+				if assetID == "" {
+					invalid++
+					continue
+				}
+				evidenceRefs := normalizeUniqueStrings(input.EvidenceRefs)
+				if len(evidenceRefs) == 0 ||
+					s.validateEvidenceReferences(ctx, projectID, userID, evidenceRefs, "low") != nil {
+					invalid++
+					continue
+				}
+				profile := database.AssetHTTPProfile{
+					ProjectID:        projectID,
+					AssetID:          assetID,
+					OwnerUserID:      userID,
+					InputURL:         input.InputURL,
+					FinalURL:         input.FinalURL,
+					StatusCode:       int(input.StatusCode),
+					Title:            input.Title,
+					BodyLength:       int64(input.BodyLength),
+					BodyHash:         input.BodyHash,
+					EvidenceRefs:     evidenceRefs,
+					Server:           input.Server,
+					ContentType:      input.ContentType,
+					RedirectLocation: input.RedirectLocation,
+					ProbeError:       input.Error,
+					ProbeState:       "triage_ready",
+				}
+				if strings.TrimSpace(input.Error) != "" || input.StatusCode <= 0 {
+					profile.ProbeState = "triage_failed"
+				}
+				saved, err := s.db.UpsertAssetHTTPProfile(ctx, profile)
+				if err != nil {
+					invalid++
+					continue
+				}
+				if saved.ProbeState == "triage_ready" {
+					ready++
+					if saved.DuplicateOfAsset != "" {
+						duplicates++
+					}
+				} else {
+					failed++
+				}
+				processedAssets = append(processedAssets, assetID)
+			}
+			if err := s.db.SyncProjectAssetWork(ctx, projectID, userID); err != nil {
+				return "", fmt.Errorf("同步资产工作队列失败: %w", err)
+			}
+			if err := s.auditHTTPProfileWrite(
+				ctx,
+				projectID,
+				userID,
+				ready,
+				failed,
+				invalid,
+				duplicates,
+				processedAssets,
+			); err != nil {
+				return "", fmt.Errorf("HTTP Profile 已写入，但审计失败: %w", err)
+			}
+			s.WakeProjectOrchestrations(projectID)
+			return fmt.Sprintf(
+				"HTTP Profile 已写回：ready=%d，failed=%d，invalid=%d，duplicate=%d",
+				ready,
+				failed,
+				invalid,
+				duplicates,
+			), nil
+		},
+	}
+}
+
+func (s *Service) auditHTTPProfileWrite(
+	ctx context.Context,
+	projectID string,
+	userID string,
+	ready int,
+	failed int,
+	invalid int,
+	duplicates int,
+	assetIDs []string,
+) error {
+	username := userID
+	if user, err := s.db.GetUserByID(ctx, userID); err == nil && user != nil {
+		username = user.Username
+	}
+	auditCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer cancel()
+	return s.db.AddAuditLog(auditCtx, database.AuditLog{
+		UserID:       userID,
+		Username:     username,
+		Action:       "asset_http.triage",
+		ResourceType: "project",
+		ResourceID:   projectID,
+		Result:       "success",
+		Detail: fmt.Sprintf(
+			"HTTP Profile 写回：ready=%d failed=%d invalid=%d duplicate=%d assets=%s",
+			ready,
+			failed,
+			invalid,
+			duplicates,
+			strings.Join(normalizeUniqueStrings(assetIDs), ","),
+		),
+	})
+}
+
 func (s *Service) insertAssetsTool() tool.BaseTool {
 	return &jsonTool{
 		name: "project_insert_assets",
@@ -2147,6 +2442,10 @@ func (s *Service) insertAssetsTool() tool.BaseTool {
 			if err != nil {
 				return "", err
 			}
+			project, err := s.db.GetActiveProject(ctx, projectID, userID)
+			if err != nil {
+				return "", err
+			}
 			type assetInput struct {
 				Name        string  `json:"name"`
 				Kind        string  `json:"kind"`
@@ -2162,93 +2461,67 @@ func (s *Service) insertAssetsTool() tool.BaseTool {
 			if len(inputs) == 0 {
 				return "", fmt.Errorf("assets_json 不能为空数组")
 			}
-			if len(inputs) > 20 {
-				return "", fmt.Errorf("单次最多写入 20 个资产")
+			intake := make([]AssetIntakeInput, 0, len(inputs))
+			source := database.AssetSourceBatch
+			if info, ok := execctx.Subagent(ctx); ok &&
+				strings.EqualFold(strings.TrimSpace(info.Kind), "worker") {
+				source = database.AssetSourceAgent
 			}
 			for _, input := range inputs {
 				kind := strings.ToLower(strings.TrimSpace(input.Kind))
-				if !database.IsSupportedAssetKind(kind) {
-					label := strings.TrimSpace(input.Name)
-					if label == "" {
-						label = strings.TrimSpace(input.Value)
+				if database.IsSupportedAssetKind(kind) {
+					normalized, normalizeErr := database.NormalizeAssetValue(kind, input.Value)
+					if normalizeErr != nil {
+						intake = append(intake, AssetIntakeInput{
+							Name:        input.Name,
+							Kind:        input.Kind,
+							Value:       input.Value,
+							Criticality: input.Criticality,
+							Status:      input.Status,
+							RiskScore:   int(input.RiskScore),
+							Source:      source,
+						})
+						continue
 					}
-					if label == "" {
-						label = "未命名"
+					candidate := database.Asset{
+						ProjectID:     projectID,
+						OwnerUserID:   userID,
+						Name:          input.Name,
+						Kind:          kind,
+						Value:         normalized,
+						Status:        "active",
+						Source:        source,
+						QualityStatus: database.AssetQualityValid,
 					}
-					return "", fmt.Errorf("资产 %s 类型 %q 不受支持，只能是 domain/ip/url/source", label, input.Kind)
+					if !database.AssetHTTPTriageEligible(project.Scope, candidate) {
+						return "", fmt.Errorf("资产 %s 不在当前项目授权范围内", input.Value)
+					}
 				}
+				intake = append(intake, AssetIntakeInput{
+					Name:        input.Name,
+					Kind:        input.Kind,
+					Value:       input.Value,
+					Criticality: input.Criticality,
+					Status:      input.Status,
+					RiskScore:   int(input.RiskScore),
+					Source:      source,
+				})
 			}
-
-			existing, err := s.db.ListProjectAssets(ctx, projectID, userID)
+			result, err := s.IngestProjectAssets(ctx, userID, projectID, intake)
 			if err != nil {
-				return "", fmt.Errorf("读取项目资产失败: %w", err)
+				return "", err
 			}
-			seen := make(map[string]bool, len(existing))
-			for _, item := range existing {
-				seen[assetKey(item.Kind, item.Value)] = true
-			}
-
 			var builder strings.Builder
-			created := 0
-			skipped := 0
-			now := time.Now().UTC()
-			for _, input := range inputs {
-				value := truncateProjectText(input.Value, projectToolShortText*2)
-				if value == "" {
-					skipped++
-					continue
-				}
-				kind := strings.ToLower(strings.TrimSpace(input.Kind))
-				dedupKey := assetKey(kind, value)
-				if seen[dedupKey] {
-					skipped++
-					continue
-				}
-				seen[dedupKey] = true
-				name := truncateProjectText(input.Name, projectToolShortText)
-				if name == "" {
-					name = value
-				}
-				status := strings.TrimSpace(input.Status)
-				if status == "" {
-					status = "active"
-				}
-				criticality := strings.TrimSpace(input.Criticality)
-				if criticality == "" {
-					criticality = "medium"
-				}
-				riskScore := int(input.RiskScore)
-				if riskScore < 0 {
-					riskScore = 0
-				}
-				if riskScore > 100 {
-					riskScore = 100
-				}
-				item := database.Asset{
-					ID:          randomID(),
-					ProjectID:   projectID,
-					OwnerUserID: userID,
-					Name:        name,
-					Kind:        kind,
-					Value:       value,
-					Status:      status,
-					Source:      database.AssetSourceBatch,
-					Criticality: criticality,
-					RiskScore:   riskScore,
-					CreatedAt:   now,
-					UpdatedAt:   now,
-				}
-				if err := s.db.CreateAsset(ctx, item); err != nil {
-					return "", fmt.Errorf("写入资产 %s 失败: %w", value, err)
-				}
-				created++
-				builder.WriteString(fmt.Sprintf("- 已写入 %s（%s，id %s）\n", value, kind, item.ID))
+			for _, item := range result.Assets {
+				builder.WriteString(fmt.Sprintf("- 已写入 %s（%s，id %s）\n", item.Value, item.Kind, item.ID))
 			}
-			builder.WriteString(fmt.Sprintf("共写入 %d 个资产，跳过 %d 个（重复或空值）。", created, skipped))
-			if err := s.db.SyncProjectAssetWork(ctx, projectID, userID); err != nil {
-				return "", fmt.Errorf("同步资产工作队列失败: %w", err)
-			}
-			s.syncProjectGraph(ctx, projectID, userID)
+			builder.WriteString(fmt.Sprintf(
+				"共写入 %d 个资产，跳过 %d 个重复、%d 个无效、%d 个失败。",
+				result.Created,
+				result.Duplicate,
+				result.Invalid,
+				result.Failed,
+			))
 			return capProjectOutput(&builder), nil
 		},
 	}
@@ -2374,7 +2647,39 @@ func (s *Service) reportFindingTool() tool.BaseTool {
 			if err != nil {
 				return "", err
 			}
+			scope, err := s.currentWorkerFindingScope(ctx, projectID)
+			if err != nil {
+				return "", err
+			}
+			assetID := firstNonEmpty(request.AssetID, currentAssetID(ctx), scope.AssetID)
 			intentID := strings.TrimSpace(request.IntentID)
+			if scope.Enforced {
+				if scope.AssetID == "" {
+					if strings.TrimSpace(request.AssetID) != "" {
+						return "", fmt.Errorf("Worker 当前 hypothesis 没有网络资产，不能绑定资产")
+					}
+					allowed, err := s.allowAssetlessSourceAudit(ctx, projectID, userID)
+					if err != nil {
+						return "", err
+					}
+					if !allowed {
+						return "", fmt.Errorf("当前 Worker 假设没有资产归属，且不满足源码审计条件")
+					}
+					assetID = ""
+				} else {
+					if strings.TrimSpace(request.AssetID) != "" &&
+						!strings.EqualFold(strings.TrimSpace(request.AssetID), scope.AssetID) {
+						return "", fmt.Errorf("Worker 只能上报当前资产 %s 的漏洞", scope.AssetID)
+					}
+					assetID = scope.AssetID
+				}
+				if intentID == "" {
+					intentID = scope.IntentID
+				}
+				if scope.IntentID != "" && !strings.EqualFold(intentID, scope.IntentID) {
+					return "", fmt.Errorf("Worker 只能关联当前 intent %s", scope.IntentID)
+				}
+			}
 			var intentNode *database.GraphNode
 			if intentID != "" {
 				intentNode, err = s.validateGraphNodeKind(ctx, projectID, intentID, "intent")
@@ -2456,7 +2761,7 @@ func (s *Service) reportFindingTool() tool.BaseTool {
 			finding := database.Vulnerability{
 				ID:                randomID(),
 				ProjectID:         projectID,
-				AssetID:           firstNonEmpty(request.AssetID, currentAssetID(ctx)),
+				AssetID:           assetID,
 				OwnerUserID:       userID,
 				Title:             title,
 				Severity:          severity,
@@ -2481,7 +2786,7 @@ func (s *Service) reportFindingTool() tool.BaseTool {
 				UpdatedAt:         now,
 			}
 			finding = database.NormalizeVulnerabilityEvidence(finding)
-			return s.submitVulnerabilityFinding(ctx, finding, request.AssetID, intentNode, intentID)
+			return s.submitVulnerabilityFinding(ctx, finding, assetID, intentNode, intentID)
 		},
 	}
 }
@@ -2547,7 +2852,7 @@ func (s *Service) upsertFindingTestResult(
 	if result == "" {
 		result = strings.TrimSpace(finding.Impact)
 	}
-	_, err := s.db.UpsertProjectTestResult(ctx, database.ProjectTestResult{
+	item := database.ProjectTestResult{
 		ProjectID:            projectID,
 		AssetID:              finding.AssetID,
 		Dimension:            dimension,
@@ -2561,7 +2866,11 @@ func (s *Service) upsertFindingTestResult(
 		OriginConversationID: execctx.ConversationID(ctx),
 		OriginRunID:          execctx.RunID(ctx),
 		CreatedAt:            time.Now().UTC(),
-	})
+	}
+	if err := s.ensureWorkProfileForIntent(ctx, execctx.UserID(ctx), projectID, &item); err != nil {
+		return err
+	}
+	_, err := s.db.UpsertProjectTestResult(ctx, item)
 	if err != nil {
 		return fmt.Errorf("写入漏洞测试结果失败: %w", err)
 	}
@@ -2920,7 +3229,7 @@ func (s *Service) syncGraphTool() tool.BaseTool {
 func (s *Service) addIntentTool() tool.BaseTool {
 	return &jsonTool{
 		name: "project_add_intent",
-		desc: "把一个待验证的攻击意图写入攻击路径；必须携带来源目标、父意图、事实或漏洞，形成可追溯的探索链路。",
+		desc: "下发一条可立即执行的攻击意图并唤醒 Worker。用户明确要求立刻测试某个目标、入口或动作时使用，priority 设为 80-100；系统会切换到该目标资产并挂起原资产运行中的 Worker，其他资产因不在焦点暂不调度。只有明确攻击路径或高概率推进未完成 Goal 的后续意图才能通过 goal_id/source_fact_id/source_finding_id 建立来源并参与资产结束后的自动唤醒。一次性查证不要自动登记新 Goal。",
 		params: map[string]*schema.ParameterInfo{
 			"title":             stringParam("意图标题", true),
 			"detail":            stringParam("意图说明/验证思路"),
@@ -2931,20 +3240,26 @@ func (s *Service) addIntentTool() tool.BaseTool {
 			"source_fact_id":    stringParam("来源事实 id，建立 derived_from 关系"),
 			"source_finding_id": stringParam("来源漏洞 id，建立 derived_from 关系"),
 			"success_criteria":  stringParam("成功标准/完成条件"),
-			"priority":          integerParam("优先级 0-100，仅用于说明"),
+			"analysis_phase":    stringParam("源码/二进制审计阶段：inventory/mapping/analysis/verification"),
+			"requires":          stringArrayParam("依赖的 Fact key；未满足时意图进入 blocked"),
+			"produces":          stringArrayParam("该意图预期产出的 Fact key"),
+			"priority":          integerParam("调度优先级 0-100；用户明确要求的即时任务使用 80-100"),
 		},
 		run: func(ctx context.Context, raw string) (string, error) {
 			var request struct {
-				Title           string  `json:"title"`
-				Detail          string  `json:"detail"`
-				Status          string  `json:"status"`
-				AssetID         string  `json:"asset_id"`
-				ParentIntentID  string  `json:"parent_intent_id"`
-				GoalID          string  `json:"goal_id"`
-				SourceFactID    string  `json:"source_fact_id"`
-				SourceFindingID string  `json:"source_finding_id"`
-				SuccessCriteria string  `json:"success_criteria"`
-				Priority        flexInt `json:"priority"`
+				Title           string   `json:"title"`
+				Detail          string   `json:"detail"`
+				Status          string   `json:"status"`
+				AssetID         string   `json:"asset_id"`
+				ParentIntentID  string   `json:"parent_intent_id"`
+				GoalID          string   `json:"goal_id"`
+				SourceFactID    string   `json:"source_fact_id"`
+				SourceFindingID string   `json:"source_finding_id"`
+				SuccessCriteria string   `json:"success_criteria"`
+				AnalysisPhase   string   `json:"analysis_phase"`
+				Requires        []string `json:"requires"`
+				Produces        []string `json:"produces"`
+				Priority        flexInt  `json:"priority"`
 			}
 			if err := decodeToolArgs(raw, &request); err != nil {
 				return "", err
@@ -2978,6 +3293,44 @@ func (s *Service) addIntentTool() tool.BaseTool {
 			}
 			if blocked {
 				return "", fmt.Errorf("资产 %s 已被资产级访问阻断，需用户重开资产后才能新增意图", assetID)
+			}
+			profile := s.resolveWorkProfile("", "", workprofile.SourceAudit)
+			if assetID != "" {
+				asset, assetErr := s.db.GetAsset(ctx, assetID, userID)
+				if assetErr != nil {
+					return "", fmt.Errorf("读取资产 Work Profile 失败: %w", assetErr)
+				}
+				profile = s.resolveWorkProfileForAsset(asset)
+				if !isAuditWorkProfile(profile) {
+					switch strings.ToLower(strings.TrimSpace(asset.Kind)) {
+					case "source":
+						profile.ID = workprofile.SourceAudit
+						profile.Version = 1
+					case "artifact":
+						profile.ID = workprofile.BinaryStatic
+						profile.Version = 1
+					}
+				}
+			}
+			dependencyDecision, dependencyErr := s.resolveAuditDependencyDecision(
+				ctx,
+				projectID,
+				assetID,
+				profile,
+				request.AnalysisPhase,
+				request.Requires,
+				request.Produces,
+			)
+			if dependencyErr != nil {
+				return "", dependencyErr
+			}
+			if isAuditWorkProfile(profile) &&
+				!dependencyDecision.InventoryReady &&
+				dependencyDecision.Phase != "inventory" {
+				return "", fmt.Errorf("代码审计必须先完成 analysis_phase=inventory 的信息收集")
+			}
+			if dependencyDecision.Blocked {
+				status = "blocked"
 			}
 			if err := s.validateCampaignAssetScope(ctx, assetID); err != nil {
 				return "", err
@@ -3102,37 +3455,70 @@ func (s *Service) addIntentTool() tool.BaseTool {
 			if priority <= 0 {
 				priority = 70
 			}
-			saved, err := s.db.CreateProjectIntentWithHypothesis(ctx, intentNode, edges, database.ProjectTestResult{
+			hypothesis := database.ProjectTestResult{
 				ProjectID:            projectID,
 				AssetID:              assetID,
 				Dimension:            truncateProjectText(title, projectToolShortText),
 				Technique:            "direct_intent_" + intentNode.ID,
-				Status:               "untested",
+				Status:               status,
+				ExecutionState:       auditExecutionStateFromIntentStatus(status),
+				StateReason:          dependencyDecision.Reason,
 				IntentID:             intentNode.ID,
 				OriginConversationID: execctx.ConversationID(ctx),
 				OriginRunID:          execctx.RunID(ctx),
 				Rationale:            truncateProjectText(detail, projectToolLongText),
 				Expected:             truncateProjectText(request.SuccessCriteria, projectToolLongText),
+				AnalysisPhase:        dependencyDecision.Phase,
+				Requires:             dependencyDecision.Requires,
+				Produces:             dependencyDecision.Produces,
 				Priority:             priority,
 				Required:             true,
 				CreatedAt:            now,
-			})
+			}
+			if err := s.ensureWorkProfileForIntent(ctx, userID, projectID, &hypothesis); err != nil {
+				return "", err
+			}
+			saved, err := s.db.CreateProjectIntentWithHypothesis(ctx, intentNode, edges, hypothesis)
 			if err != nil {
 				return "", fmt.Errorf("将 intent 加入 Worker 队列失败: %w", err)
 			}
+			if dependencyDecision.Blocked {
+				s.auditAuditDAG(
+					ctx,
+					"audit_dag.dependency_blocked",
+					projectID,
+					assetID,
+					fmt.Sprintf(
+						"hypothesis=%s phase=%s requires=%s reason=%s",
+						saved.ID,
+						dependencyDecision.Phase,
+						strings.Join(dependencyDecision.Requires, ","),
+						dependencyDecision.Reason,
+					),
+				)
+			}
 			s.syncProjectGraph(ctx, projectID, userID)
-			if handle := s.orchestrationFor(execctx.ConversationID(ctx)); handle != nil {
-				handle.signalWorkers()
+			switchWarning := ""
+			if !dependencyDecision.Blocked && priority >= 80 {
+				if err := s.switchCoordinatedAssetFocus(
+					ctx,
+					projectID,
+					assetID,
+					"用户指定优先测试资产",
+				); err != nil {
+					switchWarning = "；优先资产切换失败：" + err.Error()
+				}
 			}
 			if err := s.reviveCoordinatedRuntime(ctx); err != nil {
 				return "", fmt.Errorf("启动 Coordinator 失败: %w", err)
 			}
 			return fmt.Sprintf(
-				"已写入 intent：%s（status %s，id %s，来源边 %d）",
+				"已写入 intent：%s（status %s，id %s，来源边 %d）%s",
 				intentNode.Title,
 				intentNode.Status,
 				saved.IntentID,
 				links,
+				switchWarning,
 			), nil
 		},
 	}
@@ -3141,11 +3527,13 @@ func (s *Service) addIntentTool() tool.BaseTool {
 func (s *Service) addHintTool() tool.BaseTool {
 	return &jsonTool{
 		name: "project_add_hint",
-		desc: "把一个战术提示写入当前项目攻击路径（hint 节点），供后续规划参考。",
+		desc: "写入战术提示，供 Planner 下一轮调整方向。适合改变方向、强调漏洞类型、重点区域或方法偏好；不会直接执行测试，也不应替代一次性意图。",
 		params: map[string]*schema.ParameterInfo{
-			"title":    stringParam("提示标题", true),
-			"detail":   stringParam("提示内容"),
-			"asset_id": stringParam("关联资产 id（可选，必须是本项目资产）"),
+			"title":              stringParam("提示标题", true),
+			"detail":             stringParam("提示内容"),
+			"asset_id":           stringParam("关联资产 id（可选，必须是本项目资产）"),
+			"coverage_spec":      stringParam("可选 JSON 字符串；当该提示需要通过具体参数 case 执行验证时填写"),
+			"requires_execution": &schema.ParameterInfo{Type: schema.Boolean, Desc: "为 true 时同时创建一条待执行 coverage case"},
 		},
 		run: func(ctx context.Context, raw string) (string, error) {
 			return s.addGraphNode(ctx, raw, "hint", "active")
@@ -3161,10 +3549,12 @@ func (s *Service) addGraphNode(
 	defaultStatus string,
 ) (string, error) {
 	var request struct {
-		Title   string `json:"title"`
-		Detail  string `json:"detail"`
-		Status  string `json:"status"`
-		AssetID string `json:"asset_id"`
+		Title             string `json:"title"`
+		Detail            string `json:"detail"`
+		Status            string `json:"status"`
+		AssetID           string `json:"asset_id"`
+		CoverageSpec      string `json:"coverage_spec"`
+		RequiresExecution bool   `json:"requires_execution"`
 	}
 	if err := decodeToolArgs(raw, &request); err != nil {
 		return "", err
@@ -3195,6 +3585,23 @@ func (s *Service) addGraphNode(
 	assetID, err = s.validateProjectAsset(ctx, projectID, userID, assetID)
 	if err != nil {
 		return "", err
+	}
+	coverageKey := ""
+	coverageSpec := ""
+	if kind == "hint" && request.RequiresExecution {
+		if assetID == "" {
+			return "", fmt.Errorf("requires_execution=true 时必须指定 asset_id")
+		}
+		coverageKey, coverageSpec, err = database.NormalizeProjectTestCoverage(
+			request.CoverageSpec,
+			"hint_case",
+		)
+		if err != nil {
+			return "", err
+		}
+		if coverageKey == "" {
+			return "", fmt.Errorf("requires_execution=true 时必须提供 coverage_spec")
+		}
 	}
 	if err := s.validateCampaignAssetScope(ctx, assetID); err != nil {
 		return "", err
@@ -3234,6 +3641,33 @@ func (s *Service) addGraphNode(
 		return "", fmt.Errorf("写入攻击路径节点失败: %w", err)
 	}
 	s.syncProjectGraph(ctx, projectID, userID)
+	coverageCaseID := ""
+	if kind == "hint" && request.RequiresExecution {
+		item := database.ProjectTestResult{
+			ProjectID:            projectID,
+			AssetID:              assetID,
+			Dimension:            saved.Title,
+			Technique:            "hint_case",
+			CoverageKey:          coverageKey,
+			CoverageSpec:         coverageSpec,
+			Status:               "untested",
+			OriginConversationID: execctx.ConversationID(ctx),
+			OriginRunID:          execctx.RunID(ctx),
+			Rationale:            truncateProjectText(saved.Detail, projectToolLongText),
+			Expected:             truncateProjectText(saved.Detail, projectToolLongText),
+			Priority:             80,
+			Required:             true,
+			CreatedAt:            now,
+		}
+		if err := s.ensureWorkProfileForIntent(ctx, userID, projectID, &item); err != nil {
+			return "", err
+		}
+		coverageCase, caseErr := s.db.UpsertProjectTestResult(ctx, item)
+		if caseErr != nil {
+			return "", fmt.Errorf("创建 coverage case 失败: %w", caseErr)
+		}
+		coverageCaseID = coverageCase.ID
+	}
 	if kind == "hint" {
 		if info, ok := execctx.Subagent(ctx); !ok ||
 			!strings.EqualFold(strings.TrimSpace(info.Kind), "planner") {
@@ -3252,13 +3686,17 @@ func (s *Service) addGraphNode(
 			}
 		}
 	}
-	return fmt.Sprintf(
+	message := fmt.Sprintf(
 		"已写入攻击路径 %s 节点：%s（status %s，id %s）",
 		kind,
 		saved.Title,
 		saved.Status,
 		saved.ID,
-	), nil
+	)
+	if coverageCaseID != "" {
+		message += fmt.Sprintf("；待执行 coverage case：%s", coverageCaseID)
+	}
+	return message, nil
 }
 
 func (s *Service) resolveCampaignID(
@@ -3327,6 +3765,53 @@ func (s *Service) currentProject(ctx context.Context) (*database.Conversation, s
 		return nil, "", "", err
 	}
 	return conversation, userID, projectID, nil
+}
+
+func (s *Service) wakeAuditReleaseConversation(
+	ctx context.Context,
+	conversationID string,
+	projectID string,
+) {
+	if s == nil || s.db == nil {
+		return
+	}
+	conversationID = strings.TrimSpace(conversationID)
+	projectID = strings.TrimSpace(projectID)
+	if conversationID == "" {
+		return
+	}
+	if handle := s.orchestrationFor(conversationID); handle != nil {
+		handle.signalPlanner()
+		handle.signalWorkers()
+		return
+	}
+	record, err := s.db.GetAgentOrchestration(ctx, conversationID)
+	if err != nil {
+		if !errors.Is(err, sql.ErrNoRows) {
+			log.Printf("agent: 读取审计解锁会话编排失败 conversation=%s: %v", conversationID, err)
+		}
+		return
+	}
+	if record == nil || strings.TrimSpace(record.ProjectID) != projectID {
+		return
+	}
+	switch strings.ToLower(strings.TrimSpace(record.Status)) {
+	case database.AgentOrchestrationRunning, database.AgentOrchestrationWaitingModel:
+	default:
+		return
+	}
+	acquired, recoverErr := s.tryRecoverOrchestration(ctx, *record, time.Now().UTC())
+	if recoverErr != nil {
+		log.Printf("agent: 恢复审计解锁会话失败 conversation=%s: %v", conversationID, recoverErr)
+		return
+	}
+	if !acquired {
+		return
+	}
+	if handle := s.orchestrationFor(conversationID); handle != nil {
+		handle.signalPlanner()
+		handle.signalWorkers()
+	}
 }
 
 // syncProjectGraph 合并短时间内的重复同步请求，后台刷新攻击路径与记忆图。
@@ -3429,10 +3914,16 @@ func (s *Service) resolveFindingAsset(
 	if err != nil {
 		return "", fmt.Errorf("读取项目资产失败: %w", err)
 	}
+	bestAssetID := ""
+	bestScore := 0
 	for _, item := range items {
-		if strings.EqualFold(strings.TrimSpace(item.Value), target) {
-			return item.ID, nil
+		if score := findingAssetTargetScore(item, target); score > bestScore {
+			bestAssetID = item.ID
+			bestScore = score
 		}
+	}
+	if bestAssetID != "" {
+		return bestAssetID, nil
 	}
 
 	now := time.Now().UTC()
@@ -3458,6 +3949,57 @@ func (s *Service) resolveFindingAsset(
 		return "", fmt.Errorf("自动登记关联资产失败: %w", err)
 	}
 	return item.ID, nil
+}
+
+func findingAssetTargetScore(asset database.Asset, target string) int {
+	target = strings.TrimSpace(target)
+	if target == "" {
+		return 0
+	}
+	if strings.EqualFold(strings.TrimSpace(asset.Value), target) {
+		return 100000 + len(target)
+	}
+	targetURL, err := url.Parse(target)
+	if err != nil || targetURL.Hostname() == "" {
+		return 0
+	}
+	targetHost := strings.ToLower(targetURL.Hostname())
+	targetPort := findingURLPort(targetURL)
+	switch strings.ToLower(strings.TrimSpace(asset.Kind)) {
+	case "domain", "ip", "host":
+		if strings.EqualFold(strings.TrimSpace(asset.Value), targetHost) {
+			return 5000
+		}
+	case "url":
+		assetURL, err := url.Parse(strings.TrimSpace(asset.Value))
+		if err != nil || !strings.EqualFold(assetURL.Hostname(), targetHost) ||
+			findingURLPort(assetURL) != targetPort {
+			return 0
+		}
+		basePath := strings.TrimRight(assetURL.EscapedPath(), "/")
+		targetPath := targetURL.EscapedPath()
+		if basePath == "" || targetPath == basePath || strings.HasPrefix(targetPath, basePath+"/") {
+			return 1000 + len(basePath)
+		}
+	}
+	return 0
+}
+
+func findingURLPort(value *url.URL) string {
+	if value == nil {
+		return ""
+	}
+	if port := strings.TrimSpace(value.Port()); port != "" {
+		return port
+	}
+	switch strings.ToLower(strings.TrimSpace(value.Scheme)) {
+	case "https":
+		return "443"
+	case "http":
+		return "80"
+	default:
+		return ""
+	}
 }
 
 func inferFindingAssetKind(value string) string {
@@ -3564,8 +4106,4 @@ func truncateProjectText(value string, max int) string {
 
 func capProjectOutput(builder *strings.Builder) string {
 	return truncateProjectText(builder.String(), projectToolOutputLimit)
-}
-
-func assetKey(kind, value string) string {
-	return strings.ToLower(strings.TrimSpace(kind)) + "\x00" + strings.ToLower(strings.TrimSpace(value))
 }

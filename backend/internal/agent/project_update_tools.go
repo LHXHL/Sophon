@@ -31,6 +31,59 @@ func isGoalProofContext(ctx context.Context) bool {
 	return allowed
 }
 
+type workerFindingScope struct {
+	Enforced bool
+	AssetID  string
+	IntentID string
+}
+
+func (s *Service) currentWorkerFindingScope(
+	ctx context.Context,
+	projectID string,
+) (workerFindingScope, error) {
+	info, ok := execctx.Subagent(ctx)
+	if !ok || !strings.EqualFold(strings.TrimSpace(info.Kind), "worker") {
+		return workerFindingScope{}, nil
+	}
+	hypothesisID := strings.TrimSpace(info.HypothesisID)
+	if hypothesisID == "" {
+		return workerFindingScope{}, fmt.Errorf("Worker 缺少当前 hypothesis，禁止写回漏洞")
+	}
+	item, err := s.db.GetProjectTestResultByID(ctx, projectID, hypothesisID)
+	if err != nil {
+		return workerFindingScope{}, fmt.Errorf("读取 Worker 当前 hypothesis 失败: %w", err)
+	}
+	if item == nil {
+		return workerFindingScope{}, fmt.Errorf("Worker 当前 hypothesis 不存在")
+	}
+	return workerFindingScope{
+		Enforced: true,
+		AssetID:  strings.TrimSpace(item.AssetID),
+		IntentID: strings.TrimSpace(item.IntentID),
+	}, nil
+}
+
+func (s *Service) enforceWorkerFindingAsset(
+	ctx context.Context,
+	projectID string,
+	assetID string,
+) error {
+	scope, err := s.currentWorkerFindingScope(ctx, projectID)
+	if err != nil || !scope.Enforced {
+		return err
+	}
+	if scope.AssetID == "" {
+		if strings.TrimSpace(assetID) == "" {
+			return nil
+		}
+		return fmt.Errorf("Worker 当前 hypothesis 没有网络资产，不能写回资产漏洞")
+	}
+	if !strings.EqualFold(strings.TrimSpace(assetID), scope.AssetID) {
+		return fmt.Errorf("Worker 只能写回当前资产 %s 的漏洞", scope.AssetID)
+	}
+	return nil
+}
+
 // newProjectUpdateTools 提供攻击路径意图与漏洞记录的状态流转工具。
 func newProjectUpdateTools(service *Service) []tool.BaseTool {
 	return []tool.BaseTool{
@@ -382,6 +435,9 @@ func (s *Service) updateFindingTool() tool.BaseTool {
 			if item.ProjectID != projectID {
 				return "", fmt.Errorf("漏洞 %s 不属于当前项目", findingID)
 			}
+			if err := s.enforceWorkerFindingAsset(ctx, projectID, item.AssetID); err != nil {
+				return "", err
+			}
 			reviewContentChanged := false
 			hasResidualNotes := false
 			if status := strings.ToLower(strings.TrimSpace(request.Status)); status != "" {
@@ -547,8 +603,27 @@ func (s *Service) updateFindingTool() tool.BaseTool {
 				if err := s.upsertFindingTestResult(ctx, projectID, item); err != nil {
 					return "", err
 				}
-				if !missionSuppressesAutomaticFollowUps(ctx) {
-					s.seedFollowUpHypotheses(ctx, projectID, *item)
+				s.emitAgentTrigger(
+					ctx,
+					database.AgentTriggerFinding,
+					"",
+					map[string]interface{}{
+						"findingId":         item.ID,
+						"summary":           item.Title,
+						"severity":          item.Severity,
+						"status":            item.Status,
+						"verificationState": item.VerificationState,
+					},
+					fmt.Sprintf(
+						"finding:%s:update:%s:%s:%d",
+						item.ID,
+						item.Status,
+						item.VerificationState,
+						item.UpdatedAt.Unix(),
+					),
+				)
+				if err := s.reviveCoordinatedRuntime(ctx); err != nil {
+					return "", fmt.Errorf("启动 Coordinator 失败: %w", err)
 				}
 			}
 			s.syncProjectGraph(ctx, projectID, userID)

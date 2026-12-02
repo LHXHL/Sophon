@@ -60,6 +60,9 @@ func (h *WorkspaceHandler) Categories(c *gin.Context) {
 		if category.Kind != storagepkg.CategoryKindDirectory {
 			continue
 		}
+		if category.Name == storagepkg.AssetScreenshotCategory {
+			continue
+		}
 		if _, ok := configured[category.Name]; !ok {
 			continue
 		}
@@ -440,6 +443,9 @@ func (h *WorkspaceHandler) resolve(category, rel string) (string, string, string
 		return "", "", "", fmt.Errorf("工作空间不可用")
 	}
 	category = strings.TrimSpace(category)
+	if category == storagepkg.AssetScreenshotCategory {
+		return "", "", "", fmt.Errorf("资产截图只能通过资产权限接口访问")
+	}
 	item, ok := storagepkg.CategoryByName(category)
 	if !ok || item.Kind != storagepkg.CategoryKindDirectory {
 		return "", "", "", fmt.Errorf("工作空间类别不合法")

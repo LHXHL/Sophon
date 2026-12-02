@@ -24,10 +24,13 @@ type AssetDeleteImpact struct {
 	MemoryEntities   int64  `json:"memoryEntities"`
 	Findings         int64  `json:"findings"`
 	Tests            int64  `json:"tests"`
+	HTTPProfiles     int64  `json:"httpProfiles"`
 	GraphNodes       int64  `json:"graphNodes"`
 	CampaignRecords  int64  `json:"campaignRecords"`
 	Conversations    int64  `json:"conversations"`
 	VulnerabilityFPs int64  `json:"vulnerabilityFingerprints"`
+	Screenshots      int64  `json:"screenshots"`
+	ScreenshotBytes  int64  `json:"screenshotBytes"`
 }
 
 type Project struct {
@@ -84,20 +87,27 @@ type ProjectFact struct {
 }
 
 type Asset struct {
-	ID              string    `json:"id"`
-	ProjectID       string    `json:"projectId"`
-	OwnerUserID     string    `json:"ownerUserId"`
-	Name            string    `json:"name"`
-	Kind            string    `json:"kind"`
-	Value           string    `json:"value"`
-	NormalizedValue string    `json:"normalizedValue,omitempty"`
-	QualityStatus   string    `json:"qualityStatus,omitempty"`
-	Status          string    `json:"status"`
-	Source          string    `json:"source"`
-	Criticality     string    `json:"criticality"`
-	RiskScore       int       `json:"riskScore"`
-	CreatedAt       time.Time `json:"createdAt"`
-	UpdatedAt       time.Time `json:"updatedAt"`
+	ID                     string    `json:"id"`
+	ProjectID              string    `json:"projectId"`
+	OwnerUserID            string    `json:"ownerUserId"`
+	Name                   string    `json:"name"`
+	Kind                   string    `json:"kind"`
+	Value                  string    `json:"value"`
+	NormalizedValue        string    `json:"normalizedValue,omitempty"`
+	QualityStatus          string    `json:"qualityStatus,omitempty"`
+	Status                 string    `json:"status"`
+	Source                 string    `json:"source"`
+	Criticality            string    `json:"criticality"`
+	RiskScore              int       `json:"riskScore"`
+	HTTPStatusCode         int       `json:"httpStatusCode"`
+	HTTPTitle              string    `json:"httpTitle"`
+	HTTPBodyLength         int64     `json:"httpBodyLength"`
+	HTTPProbeState         string    `json:"httpProbeState"`
+	HTTPDuplicateOfAssetID string    `json:"httpDuplicateOfAssetId"`
+	HTTPScreenshotState    string    `json:"httpScreenshotState,omitempty"`
+	HTTPScreenshotError    string    `json:"httpScreenshotError,omitempty"`
+	CreatedAt              time.Time `json:"createdAt"`
+	UpdatedAt              time.Time `json:"updatedAt"`
 }
 
 type Vulnerability struct {
@@ -356,6 +366,7 @@ func (db *DB) DeleteProject(ctx context.Context, id, ownerUserID string) error {
 		`DELETE FROM conversations WHERE project_id = ?`,
 		`DELETE FROM vulnerabilities WHERE project_id = ?`,
 		`DELETE FROM project_asset_work WHERE project_id = ?`,
+		`DELETE FROM asset_http_profiles WHERE project_id = ?`,
 		`DELETE FROM assets WHERE project_id = ?`,
 		`DELETE FROM webshell_connections WHERE project_id = ?`,
 		`DELETE FROM project_facts WHERE project_id = ?`,
@@ -838,6 +849,40 @@ func (db *DB) ListProjectFactsByAsset(
 	return items, rows.Err()
 }
 
+// ListAuditDependencyFactsByAsset returns only facts in the exact audit scope.
+// Unlike ListProjectFactsByAsset, project-level facts do not satisfy an
+// asset-specific dependency.
+func (db *DB) ListAuditDependencyFactsByAsset(
+	ctx context.Context,
+	projectID string,
+	assetID string,
+) ([]ProjectFact, error) {
+	rows, err := db.QueryContext(
+		ctx,
+		`SELECT `+projectFactSelectColumns+`
+		 FROM project_facts
+		 WHERE project_id = ?
+		   AND asset_id = ?
+		   AND valid_to = 0
+		 ORDER BY updated_at DESC`,
+		strings.TrimSpace(projectID),
+		strings.TrimSpace(assetID),
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := make([]ProjectFact, 0)
+	for rows.Next() {
+		item, scanErr := scanProjectFact(rows)
+		if scanErr != nil {
+			return nil, scanErr
+		}
+		items = append(items, item)
+	}
+	return items, rows.Err()
+}
+
 func (db *DB) ListProjectFactsPage(
 	ctx context.Context,
 	projectID string,
@@ -1202,37 +1247,45 @@ func (db *DB) ListAssetsFiltered(
 	filter AssetFilter,
 ) ([]Asset, int, error) {
 	clauses := []string{
-		"owner_user_id = ?",
-		"LOWER(TRIM(kind)) IN ('domain', 'ip', 'url', 'host', 'source')",
+		"a.owner_user_id = ?",
+		"LOWER(TRIM(a.kind)) IN ('domain', 'ip', 'url', 'host', 'source')",
 	}
 	args := []interface{}{filter.OwnerUserID}
 	if value := strings.TrimSpace(filter.ProjectID); value != "" {
-		clauses = append(clauses, "project_id = ?")
+		clauses = append(clauses, "a.project_id = ?")
 		args = append(args, value)
 	}
 	if value := strings.ToLower(strings.TrimSpace(filter.Kind)); value != "" {
-		clauses = append(clauses, "LOWER(TRIM(kind)) = ?")
+		clauses = append(clauses, "LOWER(TRIM(a.kind)) = ?")
 		args = append(args, value)
 	}
 	if value := strings.ToLower(strings.TrimSpace(filter.Status)); value != "" {
-		clauses = append(clauses, "LOWER(TRIM(status)) = ?")
+		clauses = append(clauses, "LOWER(TRIM(a.status)) = ?")
 		args = append(args, value)
 	}
 	if value := strings.TrimSpace(filter.Search); value != "" {
 		pattern := "%" + escapeLikePattern(value) + "%"
 		clauses = append(
 			clauses,
-			`(name LIKE ? ESCAPE '\' OR value LIKE ? ESCAPE '\' OR kind LIKE ? ESCAPE '\')`,
+			`(a.name LIKE ? ESCAPE '\' OR a.value LIKE ? ESCAPE '\' OR a.kind LIKE ? ESCAPE '\')`,
 		)
 		args = append(args, pattern, pattern, pattern)
 	}
 	where := " WHERE " + strings.Join(clauses, " AND ")
 	rows, err := db.QueryContext(
 		ctx,
-		`SELECT id, project_id, owner_user_id, name, kind, value, normalized_value, quality_status, status, source,
-			criticality, risk_score, created_at, updated_at
-		 FROM assets`+where+`
-		 ORDER BY updated_at DESC, rowid DESC`,
+		`SELECT a.id, a.project_id, a.owner_user_id, a.name, a.kind, a.value,
+			a.normalized_value, a.quality_status, a.status, a.source,
+			a.criticality, a.risk_score, a.created_at, a.updated_at,
+			COALESCE(p.status_code, 0), COALESCE(p.title, ''),
+			COALESCE(p.body_length, 0), COALESCE(p.probe_state, ''),
+			COALESCE(p.duplicate_of_asset_id, ''),
+			COALESCE(p.screenshot_state, ''),
+			COALESCE(p.screenshot_error, '')
+		 FROM assets a
+		 LEFT JOIN asset_http_profiles p
+		   ON p.project_id = a.project_id AND p.asset_id = a.id`+where+`
+		 ORDER BY a.updated_at DESC, a.rowid DESC`,
 		args...,
 	)
 	if err != nil {
@@ -1259,6 +1312,13 @@ func (db *DB) ListAssetsFiltered(
 			&item.RiskScore,
 			&createdAt,
 			&updatedAt,
+			&item.HTTPStatusCode,
+			&item.HTTPTitle,
+			&item.HTTPBodyLength,
+			&item.HTTPProbeState,
+			&item.HTTPDuplicateOfAssetID,
+			&item.HTTPScreenshotState,
+			&item.HTTPScreenshotError,
 		); err != nil {
 			return nil, 0, err
 		}
@@ -1400,6 +1460,9 @@ func (db *DB) DeleteAsset(ctx context.Context, id, ownerUserID string) (*AssetDe
 	if err != nil {
 		return nil, err
 	}
+	if err := detachAssetScreenshotDuplicates(ctx, tx, projectID, id); err != nil {
+		return nil, err
+	}
 	if err := deleteAssetOwnedData(ctx, tx, projectID, ownerUserID, id); err != nil {
 		return nil, err
 	}
@@ -1419,6 +1482,33 @@ func (db *DB) DeleteAsset(ctx context.Context, id, ownerUserID string) (*AssetDe
 		return nil, err
 	}
 	return impact, nil
+}
+
+func detachAssetScreenshotDuplicates(
+	ctx context.Context,
+	tx *sql.Tx,
+	projectID string,
+	assetID string,
+) error {
+	_, err := tx.ExecContext(
+		ctx,
+		`UPDATE asset_http_profiles
+		 SET duplicate_of_asset_id = '',
+		     screenshot_state = ?,
+		     screenshot_file = '',
+		     screenshot_size = 0,
+		     screenshot_error = '代表资产已删除，等待重新截图',
+		     screenshot_retry_at = 0,
+		     screenshot_attempts = 0,
+		     screenshot_captured_at = 0,
+		     updated_at = ?
+		 WHERE project_id = ? AND duplicate_of_asset_id = ?`,
+		AssetScreenshotPending,
+		time.Now().UTC().Unix(),
+		strings.TrimSpace(projectID),
+		strings.TrimSpace(assetID),
+	)
+	return err
 }
 
 type assetDeleteQueryer interface {
@@ -1506,6 +1596,11 @@ func assetDeleteImpact(
 			args:   []interface{}{projectID, assetID},
 		},
 		{
+			target: &impact.HTTPProfiles,
+			query:  `SELECT COUNT(*) FROM asset_http_profiles WHERE project_id = ? AND asset_id = ?`,
+			args:   []interface{}{projectID, assetID},
+		},
+		{
 			target: &impact.GraphNodes,
 			query: `SELECT COUNT(*) FROM project_graph_nodes
 				WHERE project_id = ? AND (
@@ -1545,6 +1640,12 @@ func assetDeleteImpact(
 				)`,
 			args: []interface{}{projectID, projectID, ownerUserID, assetID},
 		},
+		{
+			target: &impact.Screenshots,
+			query: `SELECT COUNT(*) FROM asset_http_profiles
+				WHERE project_id = ? AND asset_id = ? AND TRIM(screenshot_file) <> ''`,
+			args: []interface{}{projectID, assetID},
+		},
 	}
 	for _, item := range counts {
 		if err := queryCount(ctx, queryer, item.query, item.target, item.args...); err != nil {
@@ -1576,6 +1677,17 @@ func assetDeleteImpact(
 		}
 		impact.CampaignRecords += count
 	}
+	if err := queryCount(
+		ctx,
+		queryer,
+		`SELECT COALESCE(SUM(screenshot_size), 0) FROM asset_http_profiles
+		 WHERE project_id = ? AND asset_id = ? AND TRIM(screenshot_file) <> ''`,
+		&impact.ScreenshotBytes,
+		projectID,
+		assetID,
+	); err != nil {
+		return nil, err
+	}
 	return impact, nil
 }
 
@@ -1604,17 +1716,20 @@ func insertAssetDeleteAudit(
 		return err
 	}
 	detail := fmt.Sprintf(
-		"asset=%s; intents=%d; facts=%d; memory_entities=%d; findings=%d; tests=%d; graph_nodes=%d; campaign_records=%d; conversations=%d; vulnerability_fingerprints=%d",
+		"asset=%s; intents=%d; facts=%d; memory_entities=%d; findings=%d; tests=%d; http_profiles=%d; graph_nodes=%d; campaign_records=%d; conversations=%d; vulnerability_fingerprints=%d; screenshots=%d; screenshot_bytes=%d",
 		impact.AssetValue,
 		impact.Intents,
 		impact.Facts,
 		impact.MemoryEntities,
 		impact.Findings,
 		impact.Tests,
+		impact.HTTPProfiles,
 		impact.GraphNodes,
 		impact.CampaignRecords,
 		impact.Conversations,
 		impact.VulnerabilityFPs,
+		impact.Screenshots,
+		impact.ScreenshotBytes,
 	)
 	_, err := tx.ExecContext(
 		ctx,
@@ -1869,6 +1984,14 @@ func deleteAssetOwnedData(
 	}
 	if _, err := tx.ExecContext(
 		ctx,
+		`DELETE FROM asset_http_profiles WHERE project_id = ? AND asset_id = ?`,
+		projectID,
+		assetID,
+	); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(
+		ctx,
 		`DELETE FROM project_test_results WHERE project_id = ? AND asset_id = ?`,
 		projectID,
 		assetID,
@@ -1997,12 +2120,14 @@ func (db *DB) UpdateAsset(ctx context.Context, item Asset) error {
 	var oldProjectID string
 	var oldName string
 	var oldValue string
+	var oldKind string
+	var oldStatus string
 	if err := tx.QueryRowContext(
 		ctx,
-		`SELECT project_id, name, value FROM assets WHERE id = ? AND owner_user_id = ?`,
+		`SELECT project_id, name, value, kind, status FROM assets WHERE id = ? AND owner_user_id = ?`,
 		item.ID,
 		item.OwnerUserID,
-	).Scan(&oldProjectID, &oldName, &oldValue); err != nil {
+	).Scan(&oldProjectID, &oldName, &oldValue, &oldKind, &oldStatus); err != nil {
 		return err
 	}
 	duplicate, err := assetDuplicateExists(ctx, tx, item, item.ID)
@@ -2045,6 +2170,42 @@ func (db *DB) UpdateAsset(ctx context.Context, item Asset) error {
 	)
 	if err := requireAffected(result, err); err != nil {
 		return err
+	}
+	if oldProjectID != item.ProjectID ||
+		!strings.EqualFold(strings.TrimSpace(oldKind), strings.TrimSpace(item.Kind)) ||
+		!strings.EqualFold(strings.TrimSpace(oldValue), strings.TrimSpace(item.Value)) ||
+		!strings.EqualFold(strings.TrimSpace(oldStatus), strings.TrimSpace(item.Status)) {
+		if oldProjectID != item.ProjectID {
+			if _, err := tx.ExecContext(
+				ctx,
+				`DELETE FROM asset_http_profiles WHERE project_id = ? AND asset_id = ?`,
+				oldProjectID,
+				item.ID,
+			); err != nil {
+				return err
+			}
+		} else if _, err := tx.ExecContext(
+			ctx,
+			`UPDATE asset_http_profiles
+			 SET input_url = ?, final_url = ?, scheme = '', host = '', port = 0,
+			     status_code = 0, title = '', body_length = 0, body_hash = '',
+			     evidence_refs = '[]', server = '', content_type = '', redirect_location = '',
+			     probe_state = ?, probe_error = '', fingerprint = '', duplicate_of_asset_id = '',
+			     priority_score = 0, priority_reason = '等待 HTTP 探测', probed_at = 0,
+			     screenshot_state = ?, screenshot_error = '', screenshot_retry_at = 0,
+			     screenshot_attempts = 0,
+			     updated_at = ?
+			 WHERE project_id = ? AND asset_id = ?`,
+			item.Value,
+			item.Value,
+			AssetHTTPProbePending,
+			AssetScreenshotStale,
+			item.UpdatedAt.Unix(),
+			oldProjectID,
+			item.ID,
+		); err != nil {
+			return err
+		}
 	}
 	if oldProjectID != "" {
 		if err := canonicalizeAssetFactRelations(

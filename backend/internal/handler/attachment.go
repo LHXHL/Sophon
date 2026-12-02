@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"mime/multipart"
 	"net/http"
 	"os"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"sophon/internal/artifacts"
 	"sophon/internal/database"
 	"sophon/internal/middleware"
 )
@@ -40,12 +42,19 @@ var textAttachmentExtensions = map[string]bool{
 }
 
 type AttachmentHandler struct {
-	db         *database.DB
-	uploadsDir string
+	db              *database.DB
+	uploadsDir      string
+	artifactManager *artifacts.Manager
 }
 
 func NewAttachmentHandler(db *database.DB, uploadsDir string) *AttachmentHandler {
 	return &AttachmentHandler{db: db, uploadsDir: filepath.Clean(uploadsDir)}
+}
+
+func (h *AttachmentHandler) SetArtifactManager(manager *artifacts.Manager) {
+	if h != nil {
+		h.artifactManager = manager
+	}
 }
 
 func (h *AttachmentHandler) Upload(c *gin.Context) {
@@ -193,6 +202,20 @@ func (h *AttachmentHandler) Upload(c *gin.Context) {
 		_ = os.Remove(absolutePath)
 		internalError(c, "save_attachment_failed", "记录附件失败")
 		return
+	}
+	if h.artifactManager != nil {
+		if _, err := h.artifactManager.RegisterPath(ctx, artifacts.RegisterRequest{
+			ProjectID:      conversation.ProjectID,
+			OwnerUserID:    user.ID,
+			ConversationID: conversation.ID,
+			MessageID:      item.MessageID,
+			OriginKind:     database.ArtifactOriginMessageUpload,
+			OriginRef:      item.ID,
+			Locator:        absolutePath,
+			OriginalName:   name,
+		}); err != nil {
+			log.Printf("artifact ingest: 登记对话附件失败 attachment=%s: %v", item.ID, err)
+		}
 	}
 	c.JSON(http.StatusCreated, attachmentResponse(item))
 }

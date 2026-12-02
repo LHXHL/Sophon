@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -197,8 +198,24 @@ func buildProjectDocx(
 	return buildProfessionalProjectDocx(project, assets, findings)
 }
 
+type docxMediaPart struct {
+	RelationshipID string
+	Target         string
+	ContentType    string
+	Data           []byte
+}
+
 // writeDocxPackage 组装正式 OOXML 包：内容类型、关系、样式、页眉页脚与元数据。
 func writeDocxPackage(documentXML, title string, generatedAt time.Time) ([]byte, error) {
+	return writeDocxPackageWithMedia(documentXML, title, generatedAt, nil)
+}
+
+func writeDocxPackageWithMedia(
+	documentXML string,
+	title string,
+	generatedAt time.Time,
+	media []docxMediaPart,
+) ([]byte, error) {
 	const contentTypes = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
   <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
@@ -395,7 +412,7 @@ func writeDocxPackage(documentXML, title string, generatedAt time.Time) ([]byte,
       <w:spacing w:after="0"/>
     </w:pPr>
     <w:r>
-      <w:rPr><w:color w:val="667085"/><w:sz w:val="16"/></w:rPr>
+      <w:rPr><w:rFonts w:ascii="DejaVu Sans" w:eastAsia="Droid Sans Fallback" w:hAnsi="DejaVu Sans" w:hint="eastAsia"/><w:color w:val="667085"/><w:sz w:val="16"/></w:rPr>
       <w:t>%s  |  机密</w:t>
     </w:r>
   </w:p>
@@ -409,26 +426,26 @@ func writeDocxPackage(documentXML, title string, generatedAt time.Time) ([]byte,
       <w:spacing w:before="0" w:after="0"/>
     </w:pPr>
     <w:r>
-      <w:rPr><w:color w:val="667085"/><w:sz w:val="16"/></w:rPr>
+      <w:rPr><w:rFonts w:ascii="DejaVu Sans" w:eastAsia="Droid Sans Fallback" w:hAnsi="DejaVu Sans" w:hint="eastAsia"/><w:color w:val="667085"/><w:sz w:val="16"/></w:rPr>
       <w:t>机密 · CONFIDENTIAL</w:t>
     </w:r>
     <w:r><w:tab/></w:r>
     <w:r>
-      <w:rPr><w:color w:val="667085"/><w:sz w:val="16"/></w:rPr>
+      <w:rPr><w:rFonts w:ascii="DejaVu Sans" w:eastAsia="Droid Sans Fallback" w:hAnsi="DejaVu Sans" w:hint="eastAsia"/><w:color w:val="667085"/><w:sz w:val="16"/></w:rPr>
       <w:t>第 </w:t>
     </w:r>
     <w:fldSimple w:instr=" PAGE ">
-      <w:r><w:rPr><w:color w:val="667085"/><w:sz w:val="16"/></w:rPr><w:t>1</w:t></w:r>
+      <w:r><w:rPr><w:rFonts w:ascii="DejaVu Sans" w:eastAsia="Droid Sans Fallback" w:hAnsi="DejaVu Sans" w:hint="eastAsia"/><w:color w:val="667085"/><w:sz w:val="16"/></w:rPr><w:t>1</w:t></w:r>
     </w:fldSimple>
     <w:r>
-      <w:rPr><w:color w:val="667085"/><w:sz w:val="16"/></w:rPr>
+      <w:rPr><w:rFonts w:ascii="DejaVu Sans" w:eastAsia="Droid Sans Fallback" w:hAnsi="DejaVu Sans" w:hint="eastAsia"/><w:color w:val="667085"/><w:sz w:val="16"/></w:rPr>
       <w:t> 页 / 共 </w:t>
     </w:r>
     <w:fldSimple w:instr=" NUMPAGES ">
-      <w:r><w:rPr><w:color w:val="667085"/><w:sz w:val="16"/></w:rPr><w:t>1</w:t></w:r>
+      <w:r><w:rPr><w:rFonts w:ascii="DejaVu Sans" w:eastAsia="Droid Sans Fallback" w:hAnsi="DejaVu Sans" w:hint="eastAsia"/><w:color w:val="667085"/><w:sz w:val="16"/></w:rPr><w:t>1</w:t></w:r>
     </w:fldSimple>
     <w:r>
-      <w:rPr><w:color w:val="667085"/><w:sz w:val="16"/></w:rPr>
+      <w:rPr><w:rFonts w:ascii="DejaVu Sans" w:eastAsia="Droid Sans Fallback" w:hAnsi="DejaVu Sans" w:hint="eastAsia"/><w:color w:val="667085"/><w:sz w:val="16"/></w:rPr>
       <w:t> 页</w:t>
     </w:r>
   </w:p>
@@ -453,16 +470,54 @@ func writeDocxPackage(documentXML, title string, generatedAt time.Time) ([]byte,
   <Company>Sophon</Company>
 </Properties>`
 
+	contentTypeDefaults := make(map[string]string, len(media))
+	var contentDefaultXML strings.Builder
+	for _, item := range media {
+		extension := strings.TrimPrefix(strings.ToLower(filepath.Ext(item.Target)), ".")
+		if extension == "" || item.ContentType == "" || contentTypeDefaults[extension] != "" {
+			continue
+		}
+		contentTypeDefaults[extension] = item.ContentType
+		contentDefaultXML.WriteString(fmt.Sprintf(
+			`  <Default Extension="%s" ContentType="%s"/>`+"\n",
+			docxEscape(extension),
+			docxEscape(item.ContentType),
+		))
+	}
+	resolvedContentTypes := strings.Replace(
+		contentTypes,
+		"</Types>",
+		contentDefaultXML.String()+"</Types>",
+		1,
+	)
+	var relationshipXML strings.Builder
+	for _, item := range media {
+		if item.RelationshipID == "" || item.Target == "" {
+			continue
+		}
+		relationshipXML.WriteString(fmt.Sprintf(
+			`  <Relationship Id="%s" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="%s"/>`+"\n",
+			docxEscape(item.RelationshipID),
+			docxEscape(item.Target),
+		))
+	}
+	resolvedDocumentRels := strings.Replace(
+		documentRels,
+		"</Relationships>",
+		relationshipXML.String()+"</Relationships>",
+		1,
+	)
+
 	buffer := &bytes.Buffer{}
 	writer := zip.NewWriter(buffer)
 	files := []struct {
 		name    string
 		content string
 	}{
-		{"[Content_Types].xml", contentTypes},
+		{"[Content_Types].xml", resolvedContentTypes},
 		{"_rels/.rels", rootRels},
 		{"word/document.xml", documentXML},
-		{"word/_rels/document.xml.rels", documentRels},
+		{"word/_rels/document.xml.rels", resolvedDocumentRels},
 		{"word/styles.xml", stylesXML},
 		{"word/settings.xml", settingsXML},
 		{"word/header1.xml", headerXML},
@@ -477,6 +532,20 @@ func writeDocxPackage(documentXML, title string, generatedAt time.Time) ([]byte,
 			return nil, err
 		}
 		if _, err := entry.Write([]byte(file.content)); err != nil {
+			_ = writer.Close()
+			return nil, err
+		}
+	}
+	for _, item := range media {
+		if item.Target == "" || len(item.Data) == 0 {
+			continue
+		}
+		entry, err := writer.Create("word/" + strings.TrimPrefix(item.Target, "/"))
+		if err != nil {
+			_ = writer.Close()
+			return nil, err
+		}
+		if _, err := entry.Write(item.Data); err != nil {
 			_ = writer.Close()
 			return nil, err
 		}

@@ -123,6 +123,59 @@ func TestListConversationsPageIncludesLatestUserMessagePreview(t *testing.T) {
 	}
 }
 
+func TestAssetTriageConversationIsReusedAndHidden(t *testing.T) {
+	db := openConversationTestDB(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	if err := db.CreateProject(ctx, Project{
+		ID: "project-asset-triage-conv", OwnerUserID: "user-1", Name: "资产探测",
+		Status: "active", CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("创建项目失败: %v", err)
+	}
+	if err := db.CreateConversation(ctx, Conversation{
+		ID: "conv-visible", OwnerUserID: "user-1", ProjectID: "project-asset-triage-conv",
+		Kind: "normal", Title: "正常会话", CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("创建正常会话失败: %v", err)
+	}
+	first, err := db.EnsureProjectAssetTriageConversation(
+		ctx,
+		"project-asset-triage-conv",
+		"user-1",
+	)
+	if err != nil || first == nil || first.Kind != ConversationKindAssetTriage {
+		t.Fatalf("创建资产 Triage 会话失败: %+v err=%v", first, err)
+	}
+	second, err := db.EnsureProjectAssetTriageConversation(
+		ctx,
+		"project-asset-triage-conv",
+		"user-1",
+	)
+	if err != nil || second == nil || second.ID != first.ID {
+		t.Fatalf("资产 Triage 会话未复用: first=%+v second=%+v err=%v", first, second, err)
+	}
+	items, _, err := db.ListConversationsPage(ctx, "user-1", 20, "")
+	if err != nil {
+		t.Fatalf("读取会话列表失败: %v", err)
+	}
+	if len(items) != 1 || items[0].ID != "conv-visible" {
+		t.Fatalf("资产 Triage 会话不应出现在用户会话列表: %+v", items)
+	}
+	projectItems, total, err := db.ListProjectConversationsPage(
+		ctx,
+		"project-asset-triage-conv",
+		"user-1",
+		20,
+		0,
+	)
+	if err != nil || total != 1 || len(projectItems) != 1 ||
+		projectItems[0].ID != "conv-visible" {
+		t.Fatalf("资产 Triage 会话不应出现在项目会话列表: total=%d items=%+v err=%v",
+			total, projectItems, err)
+	}
+}
+
 func TestListProcessDetailsByMessageIDs(t *testing.T) {
 	db := openConversationTestDB(t)
 	ctx := context.Background()

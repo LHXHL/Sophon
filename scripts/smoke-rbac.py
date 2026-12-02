@@ -1672,11 +1672,17 @@ def main():
     if not storage_config["categories"]:
         fail("存储配置缺少清理类别")
     category_names = [item["name"] for item in storage_config["categories"]]
-    for required in ("workspace", "reduction", "conversation_artifacts", "chat_uploads"):
+    for required in (
+        "workspace",
+        "reduction",
+        "conversation_artifacts",
+        "chat_uploads",
+        "asset_screenshots",
+    ):
         if required not in category_names:
             fail("存储配置缺少目录类别 %s：%s" % (required, category_names))
     dir_categories = [item for item in storage_config["categories"] if item.get("kind") == "dir"]
-    if len(dir_categories) != 4:
+    if len(dir_categories) != 5:
         fail("目录类别数量不正确：%s" % storage_config["categories"])
     for item in dir_categories:
         if not item.get("path") or "files" not in item or "bytes" not in item:

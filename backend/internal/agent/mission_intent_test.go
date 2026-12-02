@@ -51,7 +51,8 @@ func TestCoordinatedMainInstructionUsesOperatorRole(t *testing.T) {
 	for _, want := range []string{
 		"人类操作员与 Planner/Worker 之间的接口",
 		"当前运行方式：主 Agent 协调（Planner/Worker）",
-		"不得直接运行 exec、Python、扫描器、反编译、MCP 或智子执行工具",
+		"禁止使用本地执行能力",
+		"其他接口均可直接使用",
 		"当前任务目标：testxc.xmfactory.com",
 	} {
 		if !strings.Contains(instruction, want) {
@@ -461,7 +462,7 @@ func TestScopedTargetGuardAllowsUnresolvedTargets(t *testing.T) {
 	}
 }
 
-func TestMainAgentCannotDirectlyUseSubagentEntryTools(t *testing.T) {
+func TestMainAgentSubagentEntryToolsDependOnMode(t *testing.T) {
 	service := &Service{}
 	for _, mode := range []string{agentModeFast, agentModeDeep} {
 		ctx := withMissionExecution(context.Background(), missionExecution{
@@ -469,10 +470,14 @@ func TestMainAgentCannotDirectlyUseSubagentEntryTools(t *testing.T) {
 			Phase:     missionPhasePentest,
 			AgentMode: mode,
 		})
-		if allowed, reason := service.missionToolDecision(ctx, pentToolExecute, map[string]interface{}{
+		allowed, reason := service.missionToolDecision(ctx, pentToolExecute, map[string]interface{}{
 			"task": "继续深入检查所有接口",
-		}); allowed {
-			t.Fatalf("%s 模式下主 Agent 不应直接调用子 Agent 入口: %s", mode, reason)
+		})
+		if mode == agentModeFast && allowed {
+			t.Fatalf("Fast 模式不应调用子 Agent 入口: %s", reason)
+		}
+		if mode == agentModeDeep && !allowed {
+			t.Fatalf("协调模式应允许子 Agent 入口: %s", reason)
 		}
 	}
 }
@@ -1072,6 +1077,34 @@ func TestDirectPlanDoesNotAutoCoordinateForExtractedSource(t *testing.T) {
 	}
 }
 
+func TestDirectPlanCoordinatesArtifactWorkWhenMultiProfileEnabled(t *testing.T) {
+	service := &Service{cfg: config.Config{MultiProfileEnabled: true}}
+	for _, plan := range []missionPlan{
+		{
+			Mode:        missionModeCodeAudit,
+			SourceRoots: []string{"/tmp/source.zip"},
+			Stages:      []string{missionPhaseSourceAudit},
+		},
+		{
+			Mode:         missionModeAppValidation,
+			AppArtifacts: []string{"/tmp/app.apk"},
+			Stages:       []string{missionPhaseAppStatic},
+		},
+	} {
+		got := service.coordinateMainAgentPlan(
+			context.Background(),
+			"user-1",
+			"project-artifact",
+			"conv-artifact",
+			plan,
+			"",
+		)
+		if !got.Coordinated {
+			t.Fatalf("源码或二进制任务应进入 Planner/Worker 协调: %+v", got)
+		}
+	}
+}
+
 func TestDirectMainAgentPlanKeepsPathWithoutPrevalidation(t *testing.T) {
 	path := "/opt/sophon/tmp/workspace/old-conversation/x.png_a_x_00001_2_.aspx"
 	plan := directMainAgentPlan(
@@ -1250,7 +1283,7 @@ func TestRetestConversationInjectsRetestAgentPrompt(t *testing.T) {
 	}
 }
 
-func TestCoordinatedCodeAuditMainAgentKeepsOnlyCoordinatorTools(t *testing.T) {
+func TestCoordinatedCodeAuditMainAgentKeepsAllNonLocalTools(t *testing.T) {
 	root := t.TempDir()
 	source := filepath.Join(root, "tmp", "workspace", "conv-coordinator", "src")
 	if err := os.MkdirAll(source, 0o700); err != nil {
@@ -1271,12 +1304,20 @@ func TestCoordinatedCodeAuditMainAgentKeepsOnlyCoordinatorTools(t *testing.T) {
 		mcpUseToolName,
 		pentToolExecute, "project_plan_hypotheses", "project_start_hypothesis",
 		"project_complete_hypothesis", "project_report_finding", "project_record_test",
+		readSkillToolName, internetSearchToolName, "project_insert_assets",
 	} {
 		allowed, reason := service.missionToolDecision(ctx, toolName, map[string]interface{}{
 			"command": "ls", "script": "print('x')", "name": "dotnet-code-audit",
 		})
-		if allowed {
-			t.Fatalf("协调模式主 Agent 不应直接使用 %s: %s", toolName, reason)
+		if !allowed {
+			t.Fatalf("协调模式主 Agent 应允许非本地接口 %s: %s", toolName, reason)
+		}
+	}
+	for _, toolName := range []string{
+		"exec", "execute-python-script", "install-python-package", "java_decompile", "job", "tool_run",
+	} {
+		if allowed, reason := service.missionToolDecision(ctx, toolName, nil); allowed {
+			t.Fatalf("协调模式主 Agent 不应使用本地执行工具 %s: %s", toolName, reason)
 		}
 	}
 	for _, toolName := range []string{
@@ -1307,6 +1348,10 @@ func TestCoordinatedModeAllowsPlannerAndWorkerRoles(t *testing.T) {
 	if !plannerRoleToolAllowed("project_plan_hypotheses") ||
 		!plannerRoleToolAllowed("project_plan_frontier") ||
 		!plannerRoleToolAllowed("project_list_assets") ||
+		!plannerRoleToolAllowed(readSkillToolName) ||
+		!plannerRoleToolAllowed(intelSearchToolName) ||
+		!plannerRoleToolAllowed(internetSearchToolName) ||
+		!plannerRoleToolAllowed("project_insert_assets") ||
 		!plannerRoleToolAllowed("project_prove_goal") ||
 		plannerRoleToolAllowed("exec") ||
 		plannerRoleToolAllowed(mcpUseToolName) ||
@@ -1316,16 +1361,21 @@ func TestCoordinatedModeAllowsPlannerAndWorkerRoles(t *testing.T) {
 		plannerRoleToolAllowed("project_add_goal") {
 		t.Fatal("Planner 工具边界错误")
 	}
-	if coordinatedMainToolAllowed("project_plan_frontier") ||
-		coordinatedMainToolAllowed("project_record_link") ||
-		coordinatedMainToolAllowed(pentToolPlanHypotheses) ||
-		coordinatedMainToolAllowed(pentToolExecuteHypothesis) ||
+	if !coordinatedMainToolAllowed("project_plan_frontier") ||
+		!coordinatedMainToolAllowed("project_record_link") ||
+		!coordinatedMainToolAllowed(pentToolPlanHypotheses) ||
+		!coordinatedMainToolAllowed(pentToolExecuteHypothesis) ||
+		!coordinatedMainToolAllowed(mcpUseToolName) ||
+		!coordinatedMainToolAllowed(readSkillToolName) ||
+		!coordinatedMainToolAllowed(internetSearchToolName) ||
+		!coordinatedMainToolAllowed(zhiziExecToolName) ||
 		coordinatedMainToolAllowed("exec") ||
 		coordinatedMainToolAllowed("execute-python-script") ||
-		coordinatedMainToolAllowed(mcpUseToolName) ||
 		coordinatedMainToolAllowed("install-python-package") ||
-		!coordinatedMainToolAllowed("project_add_hint") ||
-		!coordinatedMainToolAllowed("project_update_goal") {
+		coordinatedMainToolAllowed("job") ||
+		coordinatedMainToolAllowed("tool_run") ||
+		coordinatedMainToolAllowed("java_decompile") ||
+		!coordinatedMainToolAllowed("project_insert_assets") {
 		t.Fatal("Main 工具边界错误")
 	}
 	if !workerRoleToolAllowed("exec") ||
@@ -1335,6 +1385,20 @@ func TestCoordinatedModeAllowsPlannerAndWorkerRoles(t *testing.T) {
 		workerRoleToolAllowed("project_plan_frontier") ||
 		workerRoleToolAllowed("project_plan_hypotheses") {
 		t.Fatal("Worker 工具边界错误")
+	}
+
+	plannerCtx := execctx.WithSubagent(context.Background(), execctx.SubagentInfo{
+		ID: "planner-1", Kind: "planner", Mode: subagentModeReadWrite, Depth: 1,
+	})
+	service := &Service{}
+	for _, toolName := range []string{
+		readSkillToolName,
+		intelSearchToolName,
+		internetSearchToolName,
+	} {
+		if allowed, reason := service.subagentToolDecision(plannerCtx, toolName, nil); !allowed {
+			t.Fatalf("Planner 应允许只读工具 %s: %s", toolName, reason)
+		}
 	}
 }
 
@@ -1700,9 +1764,18 @@ func TestFastModeToolsStayAvailableAcrossPhases(t *testing.T) {
 		missionPhasePentest,
 	)
 	coordinatedNames := missionToolNames(t, coordinatedTools)
-	if coordinatedNames["exec"] || coordinatedNames[pentToolExecute] ||
-		coordinatedNames[internetSearchToolName] {
-		t.Fatalf("协调模式不应保留主 Agent 的直接执行工具: %+v", coordinatedNames)
+	if coordinatedNames["exec"] || coordinatedNames["execute-python-script"] {
+		t.Fatalf("协调模式不应保留本地执行工具: %+v", coordinatedNames)
+	}
+	for _, expected := range []string{
+		pentToolExecute,
+		internetSearchToolName,
+		"project_list_assets",
+		"project_insert_assets",
+	} {
+		if !coordinatedNames[expected] {
+			t.Fatalf("协调模式应保留非本地接口 %s: %+v", expected, coordinatedNames)
+		}
 	}
 }
 
@@ -1744,8 +1817,8 @@ func TestInternetSearchMissionPolicy(t *testing.T) {
 	})
 	if allowed, reason := service.missionToolDecision(deepPentestCtx, internetSearchToolName, map[string]interface{}{
 		"query": "CVE-2026 example.com",
-	}); allowed {
-		t.Fatalf("协调模式主 Agent 不应直接调用互联网搜索: %s", reason)
+	}); !allowed {
+		t.Fatalf("协调模式主 Agent 应允许互联网搜索: %s", reason)
 	}
 }
 
@@ -2455,12 +2528,12 @@ func TestFastModeMissionToolDecisionBlocksDelegation(t *testing.T) {
 		ctx,
 		orchestratorControlToolName,
 		map[string]interface{}{"action": "status"},
-	); !allowed {
-		t.Fatalf("Fast 模式应允许查看历史 Worker 状态: %s", reason)
+	); allowed {
+		t.Fatalf("Fast 模式不应提供编排控制: %s", reason)
 	}
 }
 
-func TestCoordinatedModeMissionToolDecisionBlocksDirectExecution(t *testing.T) {
+func TestCoordinatedModeMissionToolDecisionBlocksOnlyLocalExecution(t *testing.T) {
 	service := newSubAgentTestService(t)
 	ctx := context.Background()
 	ctx = execctx.WithRunMode(ctx, agentModeDeep)
@@ -2474,8 +2547,8 @@ func TestCoordinatedModeMissionToolDecisionBlocksDirectExecution(t *testing.T) {
 		"execute-python-script",
 		"install-python-package",
 		"java_decompile",
-		mcpUseToolName,
-		pentToolExecute,
+		"job",
+		"tool_run",
 	} {
 		if allowed, reason := service.missionToolDecision(ctx, toolName, nil); allowed {
 			t.Fatalf("协调模式不应允许主 Agent 直接执行 %s: %s", toolName, reason)
@@ -2483,6 +2556,12 @@ func TestCoordinatedModeMissionToolDecisionBlocksDirectExecution(t *testing.T) {
 	}
 	for _, toolName := range []string{
 		orchestratorControlToolName,
+		mcpUseToolName,
+		mcpSearchToolName,
+		pentToolExecute,
+		readSkillToolName,
+		internetSearchToolName,
+		zhiziExecToolName,
 		"project_add_hint",
 		"project_add_intent",
 		"project_graph_overview",
@@ -2514,6 +2593,18 @@ func TestMainAgentInstructionUsesSingleRolePrompt(t *testing.T) {
 	coordinatedInstruction := service.mainAgentInstruction(coordinatedCtx)
 	if !strings.Contains(coordinatedInstruction, "当前运行方式：主 Agent 协调（Planner/Worker）") {
 		t.Fatalf("协调模式指令缺少运行状态")
+	}
+	for _, want := range []string{
+		"project_add_hint",
+		"project_add_intent，asset_id 必须明确，priority 使用 80-100",
+		"project_add_goal",
+		"memory_kind=constraint",
+		"worker_output/worker_trace",
+		"执行完这条意图后停止",
+	} {
+		if !strings.Contains(coordinatedInstruction, want) {
+			t.Fatalf("协调模式操舵映射缺少 %q: %s", want, coordinatedInstruction)
+		}
 	}
 	if strings.Count(coordinatedInstruction, "你是 Sophon 授权渗透测试系统的主 Agent") != 1 {
 		t.Fatalf("协调模式指令应只有一个角色身份")

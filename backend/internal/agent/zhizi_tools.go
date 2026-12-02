@@ -105,7 +105,8 @@ func (s *Service) localExecutionBlockedByZhizi(ctx context.Context) (bool, strin
 
 func isLocalExecutionToolName(name string) bool {
 	switch canonicalToolName(name) {
-	case "exec", "execute-python-script", "install-python-package", "java_decompile", "job":
+	case "exec", "execute-python-script", "install-python-package",
+		"java_decompile", "job", "tool_run":
 		return true
 	default:
 		return false

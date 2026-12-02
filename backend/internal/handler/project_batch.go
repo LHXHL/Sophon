@@ -12,11 +12,6 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-const (
-	projectBatchMaxAssets      = 500
-	projectBatchMaxSourceBytes = 1 << 20
-)
-
 type projectBatchCreateRequest struct {
 	Assets string `json:"assets"`
 	Goals  string `json:"goals"`
@@ -45,8 +40,13 @@ func (h *BusinessHandler) CreateProjectsBatch(c *gin.Context) {
 		return
 	}
 
+	limitProjectRequestBody(c)
 	var request projectBatchCreateRequest
 	if err := c.ShouldBindJSON(&request); err != nil {
+		if projectRequestBodyTooLarge(err) {
+			badRequest(c, "request_too_large", "请求体不能超过 5 MB")
+			return
+		}
 		badRequest(c, "invalid_request", "批量请求格式错误")
 		return
 	}
@@ -55,22 +55,14 @@ func (h *BusinessHandler) CreateProjectsBatch(c *gin.Context) {
 		badRequest(c, "assets_required", "资产列表不能为空")
 		return
 	}
-	if len(rawAssets) > projectBatchMaxSourceBytes {
-		badRequest(c, "assets_too_large", "资产列表不能超过 1 MB")
-		return
-	}
 
 	assets, invalid, duplicate := parseProjectBatchAssets(rawAssets)
 	if len(assets) == 0 {
 		badRequest(c, "assets_invalid", "没有可识别的 URL、域名、IP 或 CIDR")
 		return
 	}
-	if len(assets) > projectBatchMaxAssets {
-		badRequest(c, "assets_limit", "单次最多创建 500 个项目")
-		return
-	}
 	goals := projectGoalsOrDefault(request.Goals)
-	if err := validateProjectBrief(goals, ""); err != nil {
+	if err := validateProjectBrief(goals); err != nil {
 		badRequest(c, "invalid_project", err.Error())
 		return
 	}
@@ -115,6 +107,7 @@ func (h *BusinessHandler) CreateProjectsBatch(c *gin.Context) {
 				err,
 			)
 		}
+		h.requestAssetHTTPTriage(c.Request.Context(), user.ID, item.ID)
 		if _, err := h.db.SyncProjectGraph(c.Request.Context(), item); err != nil {
 			log.Printf("batch sync project graph failed: project=%s err=%v", item.ID, err)
 		}
@@ -139,8 +132,7 @@ func parseProjectBatchAssets(raw string) ([]string, int, int) {
 		if scope == "" {
 			continue
 		}
-		if len([]rune(scope)) > projectScopeMaxRunes ||
-			len(database.ParseProjectScopeAssets(scope)) == 0 {
+		if len(database.ParseProjectScopeAssets(scope)) == 0 {
 			invalid++
 			continue
 		}

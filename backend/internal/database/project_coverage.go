@@ -26,10 +26,15 @@ type AssetCoverageState struct {
 	TestsCovered            int    `json:"testsCovered"`
 	TestsOpen               int    `json:"testsOpen"`
 	TestsBlocked            int    `json:"testsBlocked"`
+	TestsBlockedDebt        int    `json:"testsBlockedDebt"`
+	TestsAssetBlocked       int    `json:"testsAssetBlocked"`
 	TestsSuspicious         int    `json:"testsSuspicious"`
+	TestsExhausted          int    `json:"testsExhausted"`
 	RequiredOpen            int    `json:"requiredOpen"`
 	RequiredBlocked         int    `json:"requiredBlocked"`
+	RequiredBlockedDebt     int    `json:"requiredBlockedDebt"`
 	RequiredSuspicious      int    `json:"requiredSuspicious"`
+	RequiredExhausted       int    `json:"requiredExhausted"`
 	Findings                int    `json:"findings"`
 	FindingsWithoutEvidence int    `json:"findingsWithoutEvidence"`
 }
@@ -51,6 +56,10 @@ type ProjectCoverage struct {
 	TestsOpenRequired       int                  `json:"testsOpenRequired"`
 	TestsOpenOptional       int                  `json:"testsOpenOptional"`
 	TestsBlocked            int                  `json:"testsBlocked"`
+	TestsBlockedDebt        int                  `json:"testsBlockedDebt"`
+	TestsAssetBlocked       int                  `json:"testsAssetBlocked"`
+	TestsExhausted          int                  `json:"testsExhausted"`
+	TestsExhaustedRequired  int                  `json:"testsExhaustedRequired"`
 	TestCoverageRatio       float64              `json:"testCoverageRatio"`
 	FindingsTotal           int                  `json:"findingsTotal"`
 	FindingsConfirmed       int                  `json:"findingsConfirmed"`
@@ -150,7 +159,11 @@ func (db *DB) ProjectCoverage(
 		coverage.TestsOpenRequired += item.RequiredOpen
 		coverage.TestsOpenOptional += item.TestsOpen - item.RequiredOpen
 		coverage.TestsBlocked += item.TestsBlocked
+		coverage.TestsBlockedDebt += item.TestsBlockedDebt
+		coverage.TestsAssetBlocked += item.TestsAssetBlocked
 		coverage.TestsSuspicious += item.TestsSuspicious
+		coverage.TestsExhausted += item.TestsExhausted
+		coverage.TestsExhaustedRequired += item.RequiredExhausted
 	}
 	for assetID, item := range findingCoverage.ByAsset {
 		if !eligibleAssets[assetID] {
@@ -198,6 +211,9 @@ func (db *DB) ProjectCoverage(
 			})
 		case "blocked":
 			targetedAssets[test.AssetID] = true
+			if IsAssetAccessBlockedReason(test.StateReason) {
+				break
+			}
 			targets = append(targets, CoverageTarget{
 				Kind:    "test",
 				RefID:   test.ID,
@@ -205,6 +221,16 @@ func (db *DB) ProjectCoverage(
 				Label:   coverageTestLabel(test),
 				Reason:  coverageTestReason(test, "测试被阻断"),
 				Score:   coverageTestScore(test, 55),
+			})
+		case "exhausted":
+			targetedAssets[test.AssetID] = true
+			targets = append(targets, CoverageTarget{
+				Kind:    "test",
+				RefID:   test.ID,
+				AssetID: test.AssetID,
+				Label:   coverageTestLabel(test),
+				Reason:  coverageTestReason(test, "测试耗尽但仍存在覆盖债"),
+				Score:   coverageTestScore(test, 50),
 			})
 		}
 	}
@@ -381,10 +407,15 @@ func (db *DB) ProjectCoverage(
 			TestsCovered:            testState.TestsCovered,
 			TestsOpen:               testState.TestsOpen,
 			TestsBlocked:            testState.TestsBlocked,
+			TestsBlockedDebt:        testState.TestsBlockedDebt,
+			TestsAssetBlocked:       testState.TestsAssetBlocked,
 			TestsSuspicious:         testState.TestsSuspicious,
+			TestsExhausted:          testState.TestsExhausted,
 			RequiredOpen:            testState.RequiredOpen,
 			RequiredBlocked:         testState.RequiredBlocked,
+			RequiredBlockedDebt:     testState.RequiredBlockedDebt,
 			RequiredSuspicious:      testState.RequiredSuspicious,
+			RequiredExhausted:       testState.RequiredExhausted,
 			Findings:                findingState.FindingsTotal,
 			FindingsWithoutEvidence: findingState.WithoutEvidence,
 		})

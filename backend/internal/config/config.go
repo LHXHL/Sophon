@@ -55,6 +55,8 @@ type Config struct {
 	AgentSubagentMaxDuration   int
 	AgentSubagentMaxCPUSeconds int
 	AgentSubagentMaxProcesses  int
+	MultiProfileEnabled        bool
+	ArtifactIngestEnabled      bool
 	HITLEnabled                bool
 	HITLTools                  string
 	HITLTimeoutSeconds         int
@@ -132,6 +134,8 @@ type agentSection struct {
 	SubagentMaxDuration    *int       `yaml:"subagent_max_duration_seconds"`
 	SubagentMaxCPUSeconds  *int       `yaml:"subagent_max_cpu_seconds"`
 	SubagentMaxProcesses   *int       `yaml:"subagent_max_processes"`
+	MultiProfileEnabled    *bool      `yaml:"multi_profile_enabled"`
+	ArtifactIngestEnabled  *bool      `yaml:"artifact_ingest_enabled"`
 	LLM                    llmSection `yaml:"llm"`
 }
 
@@ -213,6 +217,7 @@ func defaultStorageConfig() StorageConfig {
 			"reduction":              {Enabled: true, RetentionDays: 7, Path: "tmp/reduction"},
 			"conversation_artifacts": {Enabled: true, RetentionDays: 30, Path: "data/conversation_artifacts"},
 			"chat_uploads":           {Enabled: true, RetentionDays: 90, Path: "chat_uploads"},
+			"asset_screenshots":      {Enabled: true, RetentionDays: 30, Path: "data/asset_screenshots"},
 		},
 	}
 }
@@ -268,11 +273,13 @@ func Load() (Config, error) {
 		AgentMaxHypotheses:         normalizeAgentMaxHypotheses(pickIntAllowZero("SOPHON_AGENT_MAX_HYPOTHESES", file.Agent.MaxHypotheses, 200)),
 		AgentMaxDurationSeconds:    pickIntAllowZero("SOPHON_AGENT_MAX_DURATION_SECONDS", file.Agent.MaxDurationSeconds, 0),
 		AgentMaxConcurrentSessions: normalizeAgentMaxConcurrentSessions(pickInt("SOPHON_AGENT_MAX_CONCURRENT_SESSIONS", file.Agent.MaxConcurrentSessions, 5)),
-		AgentSubagentConcurrency:   normalizeSubagentMaxConcurrency(pickInt("SOPHON_AGENT_SUBAGENT_MAX_CONCURRENCY", file.Agent.SubagentMaxConcurrency, 2)),
+		AgentSubagentConcurrency:   normalizeSubagentMaxConcurrency(pickInt("SOPHON_AGENT_SUBAGENT_MAX_CONCURRENCY", file.Agent.SubagentMaxConcurrency, 3)),
 		AgentSubagentMaxToolCalls:  normalizeSubagentMaxToolCalls(pickIntAllowZero("SOPHON_AGENT_SUBAGENT_MAX_TOOL_CALLS", file.Agent.SubagentMaxToolCalls, 80)),
 		AgentSubagentMaxDuration:   normalizeSubagentMaxDuration(pickInt("SOPHON_AGENT_SUBAGENT_MAX_DURATION_SECONDS", file.Agent.SubagentMaxDuration, 1800)),
 		AgentSubagentMaxCPUSeconds: normalizeSubagentMaxCPUSeconds(pickInt("SOPHON_AGENT_SUBAGENT_MAX_CPU_SECONDS", file.Agent.SubagentMaxCPUSeconds, 900)),
 		AgentSubagentMaxProcesses:  normalizeSubagentMaxProcesses(pickInt("SOPHON_AGENT_SUBAGENT_MAX_PROCESSES", file.Agent.SubagentMaxProcesses, 8)),
+		MultiProfileEnabled:        pickBool("SOPHON_MULTI_PROFILE_ENABLED", file.Agent.MultiProfileEnabled, false),
+		ArtifactIngestEnabled:      pickBool("SOPHON_ARTIFACT_INGEST_ENABLED", file.Agent.ArtifactIngestEnabled, false),
 		HITLEnabled:                pickBool("SOPHON_HITL_ENABLED", file.HITL.Enabled, true),
 		HITLTools:                  pickHITLTools(file.HITL.Tools),
 		HITLTimeoutSeconds:         pickInt("SOPHON_HITL_TIMEOUT_SECONDS", file.HITL.TimeoutSeconds, 300),
@@ -624,7 +631,7 @@ func firstLLMAPIKey(keys []string) string {
 
 func normalizeSubagentMaxConcurrency(value int) int {
 	if value <= 0 {
-		return 2
+		return 3
 	}
 	if value > 16 {
 		return 16

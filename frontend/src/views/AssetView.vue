@@ -23,6 +23,13 @@ interface Asset {
   source: string
   criticality: string
   riskScore: number
+  httpStatusCode: number
+  httpTitle: string
+  httpBodyLength: number
+  httpProbeState: string
+  httpDuplicateOfAssetId: string
+  httpScreenshotState?: string
+  httpScreenshotError?: string
   createdAt: string
   updatedAt: string
 }
@@ -56,6 +63,8 @@ interface AssetDeleteImpact {
   campaignRecords: number
   conversations: number
   vulnerabilityFingerprints: number
+  screenshots: number
+  screenshotBytes: number
 }
 
 const STATUS_OPTIONS = [
@@ -161,6 +170,91 @@ function projectName(projectId: string) {
     return t('asset.unlinked')
   }
   return projects.value.find((project) => project.id === projectId)?.name ?? projectId
+}
+
+function assetHTTPState(asset: Asset) {
+  if (asset.kind === 'source') {
+    return '-'
+  }
+  if (!asset.httpProbeState) {
+    return t('project.assetHTTPPending')
+  }
+  if (asset.httpProbeState === 'pending' || asset.httpProbeState === 'stale') {
+    return t('project.assetHTTPPending')
+  }
+  if (asset.httpDuplicateOfAssetId) {
+    return t('project.assetHTTPDuplicate')
+  }
+  if (asset.httpProbeState === 'triage_failed') {
+    return t('project.assetHTTPFailed')
+  }
+  return asset.httpStatusCode ? `HTTP ${asset.httpStatusCode}` : t('project.assetHTTPReady')
+}
+
+function assetHTTPTone(asset: Asset) {
+  if (asset.httpDuplicateOfAssetId) {
+    return 'duplicate'
+  }
+  if (asset.httpProbeState === 'triage_failed') {
+    return 'failed'
+  }
+  if (asset.httpProbeState === 'pending' || asset.httpProbeState === 'stale') {
+    return 'pending'
+  }
+  if (asset.httpStatusCode) {
+    return 'ready'
+  }
+  return 'pending'
+}
+
+function assetHTTPLength(asset: Asset) {
+  return asset.httpProbeState ? asset.httpBodyLength : '-'
+}
+
+function assetScreenshotState(asset: Asset) {
+  if (asset.httpScreenshotState === 'ready') {
+    return 'ready'
+  }
+  if (asset.httpScreenshotState === 'pending' || asset.httpScreenshotState === 'stale') {
+    return 'pending'
+  }
+  if (asset.httpScreenshotState === 'failed') {
+    return 'failed'
+  }
+  return 'none'
+}
+
+function assetScreenshotLabel(asset: Asset) {
+  switch (assetScreenshotState(asset)) {
+    case 'pending':
+      return t('project.assetHTTPScreenshotPending')
+    case 'failed':
+      return t('project.assetHTTPScreenshotFailed')
+    default:
+      return t('project.assetHTTPScreenshotUnavailable')
+  }
+}
+
+function assetScreenshotURL(asset: Asset) {
+  return `/api/assets/${encodeURIComponent(asset.id)}/screenshot`
+}
+
+function markScreenshotUnavailable(asset: Asset) {
+  asset.httpScreenshotState = 'failed'
+  asset.httpScreenshotError = t('project.assetHTTPScreenshotFailed')
+}
+
+function formatBytes(value: number) {
+  if (!value) {
+    return '0 B'
+  }
+  if (value < 1024) {
+    return `${value} B`
+  }
+  if (value < 1024 * 1024) {
+    return `${(value / 1024).toFixed(1)} KB`
+  }
+  return `${(value / (1024 * 1024)).toFixed(1)} MB`
 }
 
 function kindTone(kind: string) {
@@ -633,6 +727,10 @@ onUnmounted(() => {
               <th>{{ t('project.assetName') }}</th>
               <th>{{ t('project.assetKind') }}</th>
               <th>{{ t('project.assetValue') }}</th>
+              <th>{{ t('project.assetHTTP') }}</th>
+              <th>{{ t('project.assetHTTPTitle') }}</th>
+              <th>{{ t('project.assetHTTPLength') }}</th>
+              <th>{{ t('project.assetHTTPScreenshot') }}</th>
               <th>{{ t('asset.project') }}</th>
               <th>{{ t('asset.source') }}</th>
               <th class="asset-status-column">{{ t('common.status') }}</th>
@@ -668,6 +766,44 @@ onUnmounted(() => {
                     <svg v-else viewBox="0 0 24 24"><path d="m5 12 4 4L19 6" /></svg>
                   </button>
                 </div>
+              </td>
+              <td>
+                <span class="asset-http-state" :class="`tone-${assetHTTPTone(asset)}`">
+                  {{ assetHTTPState(asset) }}
+                </span>
+              </td>
+              <td>
+                <span class="asset-http-title" :title="asset.httpTitle">
+                  {{ asset.httpTitle || '-' }}
+                </span>
+              </td>
+              <td><span class="asset-http-length">{{ assetHTTPLength(asset) }}</span></td>
+              <td>
+                <a
+                  v-if="assetScreenshotState(asset) === 'ready'"
+                  class="asset-screenshot-link"
+                  :href="assetScreenshotURL(asset)"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  :aria-label="`${t('project.assetHTTPScreenshot')}: ${asset.name}`"
+                >
+                  <img
+                    class="asset-screenshot-thumb"
+                    :src="assetScreenshotURL(asset)"
+                    :alt="`${asset.name} ${t('project.assetHTTPScreenshot')}`"
+                    loading="lazy"
+                    decoding="async"
+                    @error="markScreenshotUnavailable(asset)"
+                  />
+                </a>
+                <span
+                  v-else
+                  class="asset-screenshot-state"
+                  :class="`tone-${assetScreenshotState(asset)}`"
+                  :title="asset.httpScreenshotError || ''"
+                >
+                  {{ assetScreenshotLabel(asset) }}
+                </span>
               </td>
               <td><span class="asset-project-badge">{{ projectName(asset.projectId) }}</span></td>
               <td><span class="asset-source-badge" :class="`source-${asset.source || 'unknown'}`">{{ sourceLabel(asset.source) }}</span></td>
@@ -781,6 +917,7 @@ onUnmounted(() => {
               <li><span>{{ t('asset.deleteImpactGraphNodes') }}</span><b>{{ deleteImpact.graphNodes }}</b></li>
               <li><span>{{ t('asset.deleteImpactCampaigns') }}</span><b>{{ deleteImpact.campaignRecords }}</b></li>
               <li><span>{{ t('asset.deleteImpactConversations') }}</span><b>{{ deleteImpact.conversations }}</b></li>
+              <li><span>{{ t('asset.deleteImpactScreenshots') }}</span><b>{{ deleteImpact.screenshots }} · {{ formatBytes(deleteImpact.screenshotBytes) }}</b></li>
             </ul>
           </div>
           <footer>
@@ -1300,7 +1437,7 @@ onUnmounted(() => {
 
 .asset-table-section .asset-table {
   width: 100%;
-  min-width: 1240px;
+  min-width: 1440px;
   border: 1px solid var(--line);
   border-collapse: collapse;
   background: var(--surface);
@@ -1910,7 +2047,7 @@ onUnmounted(() => {
 }
 
 .asset-table {
-  min-width: 1110px;
+  min-width: 1440px;
   border-collapse: separate;
   border-spacing: 0;
 }
@@ -2051,6 +2188,93 @@ onUnmounted(() => {
   font-size: 8px;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.asset-http-state {
+  display: inline-flex;
+  min-height: 18px;
+  align-items: center;
+  padding: 1px 6px;
+  border: 1px solid var(--border);
+  border-radius: 2px;
+  color: var(--text-muted);
+  font-family: var(--mono);
+  font-size: 8px;
+  white-space: nowrap;
+}
+
+.asset-http-state.tone-ready {
+  border-color: color-mix(in srgb, var(--asset-mint) 42%, var(--border));
+  color: var(--asset-mint);
+}
+
+.asset-http-state.tone-failed {
+  border-color: color-mix(in srgb, var(--asset-coral) 42%, var(--border));
+  color: var(--asset-coral);
+}
+
+.asset-http-state.tone-duplicate {
+  border-color: color-mix(in srgb, var(--asset-amber) 42%, var(--border));
+  color: var(--asset-amber);
+}
+
+.asset-http-title {
+  display: block;
+  max-width: 180px;
+  overflow: hidden;
+  color: var(--text-secondary);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.asset-http-length {
+  color: var(--text-muted);
+  font-family: var(--mono);
+}
+
+.asset-screenshot-link {
+  display: block;
+  width: 180px;
+  height: 101px;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  background: var(--field-bg);
+}
+
+.asset-screenshot-link:hover {
+  border-color: color-mix(in srgb, var(--asset-accent) 55%, var(--border));
+}
+
+.asset-screenshot-thumb {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  object-position: top center;
+}
+
+.asset-screenshot-state {
+  display: inline-flex;
+  min-width: 54px;
+  justify-content: center;
+  padding: 2px 5px;
+  border: 1px solid var(--border);
+  border-radius: 2px;
+  color: var(--text-muted);
+  font-family: var(--mono);
+  font-size: 8px;
+  white-space: nowrap;
+}
+
+.asset-screenshot-state.tone-pending {
+  color: var(--asset-amber);
+  border-color: color-mix(in srgb, var(--asset-amber) 35%, var(--border));
+}
+
+.asset-screenshot-state.tone-failed {
+  color: var(--asset-coral);
+  border-color: color-mix(in srgb, var(--asset-coral) 35%, var(--border));
 }
 
 .asset-value-cell button,
@@ -2722,6 +2946,9 @@ onUnmounted(() => {
       'name name actions'
       'kind status criticality'
       'value value value'
+      'http http length'
+      'screenshot screenshot screenshot'
+      'title title title'
       'project project risk'
       'source source source';
     gap: 5px;
@@ -2750,38 +2977,68 @@ onUnmounted(() => {
   }
 
   .asset-table td:nth-child(4) {
-    grid-area: project;
+    grid-area: http;
     display: flex;
     align-items: center;
   }
 
   .asset-table td:nth-child(5) {
-    grid-area: source;
+    grid-area: title;
     display: flex;
     align-items: center;
   }
 
   .asset-table td:nth-child(6) {
+    grid-area: length;
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+  }
+
+  .asset-table td:nth-child(7) {
+    grid-area: screenshot;
+    display: flex;
+    align-items: center;
+  }
+
+  .asset-screenshot-link {
+    width: 220px;
+    height: 124px;
+  }
+
+  .asset-table td:nth-child(8) {
+    grid-area: project;
+    display: flex;
+    align-items: center;
+  }
+
+  .asset-table td:nth-child(9) {
+    grid-area: source;
+    display: flex;
+    align-items: center;
+  }
+
+  .asset-table td:nth-child(10) {
     grid-area: status;
     display: flex;
     align-items: center;
   }
 
-  .asset-table td:nth-child(7) {
+  .asset-table td:nth-child(11) {
     grid-area: criticality;
     display: flex;
     align-items: center;
     justify-content: flex-end;
   }
 
-  .asset-table td:nth-child(8) {
+  .asset-table td:nth-child(12) {
     grid-area: risk;
     display: flex;
     align-items: center;
     justify-content: flex-end;
   }
 
-  .asset-table td:nth-child(9) {
+  .asset-table td:nth-child(13) {
     display: none;
   }
 

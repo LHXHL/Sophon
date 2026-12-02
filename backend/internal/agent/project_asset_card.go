@@ -142,6 +142,14 @@ func (s *Service) renderProjectAssetCard(
 		asset.Criticality,
 		asset.RiskScore,
 	))
+	profile := s.resolveWorkProfileForAsset(asset)
+	builder.WriteString(fmt.Sprintf(
+		"- Work Profile：%s v%d，resource=%s，surface=%s\n",
+		profile.ID,
+		profile.Version,
+		orDefaultProjectToolValue(profile.ResourceClass, "-"),
+		orDefaultProjectToolValue(firstString(profile.SurfaceKinds), "-"),
+	))
 	builder.WriteString(fmt.Sprintf(
 		"- 覆盖：status=%s，tests=%d/%d，required-open=%d，blocked=%d，suspicious=%d\n",
 		coverageStatus,

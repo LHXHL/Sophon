@@ -16,6 +16,72 @@ const (
 	maxBlockedAlternativesPerRun  = 20
 )
 
+var automaticBlockedAlternativesEnabled = false
+
+func (s *Service) assetFocusUsage(
+	ctx context.Context,
+	projectID string,
+	assetID string,
+) (time.Time, int, error) {
+	assetID = strings.TrimSpace(assetID)
+	if assetID == "" {
+		return time.Time{}, 0, nil
+	}
+	userID := strings.TrimSpace(execctx.UserID(ctx))
+	if userID == "" {
+		return time.Time{}, 0, nil
+	}
+	work, err := s.db.GetProjectAssetWork(ctx, projectID, userID, assetID)
+	if err != nil || work == nil {
+		return time.Time{}, 0, err
+	}
+	switch work.WorkState {
+	case database.AssetWorkActive, database.AssetWorkTesting, database.AssetWorkNeedsFollowup:
+	default:
+		return time.Time{}, 0, nil
+	}
+	focusStartedAt := work.FocusStartedAt
+	if focusStartedAt.IsZero() {
+		focusStartedAt = work.CreatedAt
+	}
+	if focusStartedAt.IsZero() {
+		return time.Time{}, 0, nil
+	}
+	total, err := s.db.CountProjectHypothesesForAssetSince(ctx, projectID, assetID, focusStartedAt)
+	if err != nil {
+		return time.Time{}, 0, err
+	}
+	return focusStartedAt, total, nil
+}
+
+func (s *Service) assetFocusBudgetStatus(
+	ctx context.Context,
+	projectID string,
+	assetID string,
+) (bool, string, error) {
+	focusStartedAt, total, err := s.assetFocusUsage(ctx, projectID, assetID)
+	if err != nil || focusStartedAt.IsZero() {
+		return false, "", err
+	}
+	profileID, budget := s.runtimeBudgetForAssetID(ctx, projectID, assetID, "")
+	if budget.Minutes > 0 &&
+		time.Since(focusStartedAt) >= time.Duration(budget.Minutes)*time.Minute {
+		return true, fmt.Sprintf(
+			"%s 当前资产探索时间预算 %d 分钟已耗尽，本轮必须停止扩写并汇总残余方向",
+			profileID,
+			budget.Minutes,
+		), nil
+	}
+	if budget.Hypotheses > 0 && total >= budget.Hypotheses {
+		return true, fmt.Sprintf(
+			"%s 当前资产探索假设预算 %d 条已耗尽，本轮必须停止扩写并汇总残余方向",
+			profileID,
+			budget.Hypotheses,
+		), nil
+	}
+	return false, "", nil
+}
+
 func (s *Service) activeGraphNodeCapacity(
 	ctx context.Context,
 	projectID string,
@@ -51,7 +117,13 @@ func (s *Service) activeGraphNodeCapacity(
 			slots = remaining
 		}
 	}
+	_, runtimeBudget := s.runtimeBudgetForAssetID(ctx, projectID, assetID, "")
 	if limit := activeGraphNodeLimit(kind); limit > 0 {
+		if kind == "intent" &&
+			assetID != "" &&
+			runtimeBudget.ActiveHypotheses > 0 {
+			limit = runtimeBudget.ActiveHypotheses
+		}
 		active, err := s.db.CountActiveProjectGraphNodes(ctx, projectID, kind, assetID)
 		if err != nil {
 			return 0, "", err
@@ -70,6 +142,24 @@ func (s *Service) activeGraphNodeCapacity(
 		}
 		if remaining := limit - active; remaining < slots {
 			slots = remaining
+		}
+	}
+	if kind == "intent" && assetID != "" {
+		exhausted, reason, err := s.assetFocusBudgetStatus(ctx, projectID, assetID)
+		if err != nil {
+			return 0, "", err
+		}
+		if exhausted {
+			return 0, reason, nil
+		}
+		_, total, err := s.assetFocusUsage(ctx, projectID, assetID)
+		if err != nil {
+			return 0, "", err
+		}
+		if runtimeBudget.Hypotheses > 0 {
+			if remaining := runtimeBudget.Hypotheses - total; remaining < slots {
+				slots = remaining
+			}
 		}
 	}
 	return slots, "", nil
@@ -221,104 +311,6 @@ func (s *Service) latestIntentSourceRootID(
 	return ""
 }
 
-// spawnFindingFollowUpIntents 把漏洞后续验证方向固化为 intent 节点，
-// 并建立 finding --derived_from--> intent 链路。
-func (s *Service) spawnFindingFollowUpIntents(
-	ctx context.Context,
-	projectID string,
-	finding *database.Vulnerability,
-) error {
-	if missionSuppressesAutomaticFollowUps(ctx) {
-		return nil
-	}
-	if finding == nil || strings.TrimSpace(finding.AssetID) == "" {
-		return nil
-	}
-	if !shouldGenerateFollowUps(*finding) {
-		return nil
-	}
-	findingNode, err := s.materializeFindingNode(ctx, projectID, finding)
-	if err != nil {
-		return err
-	}
-	s.graphWriteMu.Lock()
-	defer s.graphWriteMu.Unlock()
-	hypotheses := buildFollowUpHypotheses(*finding)
-	slots, limitMessage, err := s.activeGraphNodeCapacity(
-		ctx,
-		projectID,
-		"intent",
-		finding.AssetID,
-	)
-	if err != nil {
-		return err
-	}
-	if limitMessage != "" || slots <= 0 {
-		return nil
-	}
-	if len(hypotheses) > slots {
-		hypotheses = hypotheses[:slots]
-	}
-	now := time.Now().UTC()
-	for _, candidate := range hypotheses {
-		title := normalizeGraphNodeTitle(fmt.Sprintf(
-			"[后续] %s/%s：%s",
-			candidate.Dimension,
-			orDefaultProjectToolValue(candidate.Technique, "验证"),
-			candidate.Rationale,
-		))
-		if title == "" {
-			continue
-		}
-		sourceRefID := "finding:" + finding.ID + ":" +
-			strings.ToLower(strings.TrimSpace(candidate.Dimension)) + ":" +
-			strings.ToLower(strings.TrimSpace(candidate.Technique))
-		if existing, lookupErr := s.db.GetProjectGraphNodeBySourceRef(
-			ctx,
-			projectID,
-			"intent",
-			finding.AssetID,
-			sourceRefID,
-		); lookupErr == nil && existing != nil {
-			if err := s.linkGraphEdge(ctx, projectID, findingNode.ID, existing.ID, "derived_from"); err != nil {
-				return err
-			}
-			candidate.ProjectID = projectID
-			candidate.IntentID = existing.ID
-			candidate.OriginConversationID = execctx.ConversationID(ctx)
-			candidate.OriginRunID = execctx.RunID(ctx)
-			_, _ = s.db.UpsertProjectTestResult(ctx, candidate)
-			continue
-		}
-		intent, err := s.db.UpsertProjectGraphNode(ctx, database.GraphNode{
-			ID:          randomID(),
-			ProjectID:   projectID,
-			Kind:        "intent",
-			Title:       title,
-			Detail:      truncateProjectText(candidate.Expected, projectToolLongText),
-			Status:      "open",
-			Confidence:  70,
-			AssetID:     finding.AssetID,
-			Source:      "finding-follow-up",
-			SourceRefID: sourceRefID,
-			CreatedAt:   now,
-			UpdatedAt:   now,
-		})
-		if err != nil {
-			return err
-		}
-		if err := s.linkGraphEdge(ctx, projectID, findingNode.ID, intent.ID, "derived_from"); err != nil {
-			return err
-		}
-		candidate.ProjectID = projectID
-		candidate.IntentID = intent.ID
-		candidate.OriginConversationID = execctx.ConversationID(ctx)
-		candidate.OriginRunID = execctx.RunID(ctx)
-		_, _ = s.db.UpsertProjectTestResult(ctx, candidate)
-	}
-	return nil
-}
-
 // spawnBlockedIntentAlternatives 为 blocked intent 派生一条替代路径。
 // 派生边始终是 blocked intent --derived_from--> replacement intent。
 func (s *Service) spawnBlockedIntentAlternatives(
@@ -326,6 +318,9 @@ func (s *Service) spawnBlockedIntentAlternatives(
 	projectID string,
 	intent *database.GraphNode,
 ) (int, error) {
+	if !automaticBlockedAlternativesEnabled {
+		return 0, nil
+	}
 	if intent == nil ||
 		intent.Kind != "intent" ||
 		(intent.Status != "blocked" && intent.Status != "capacity_blocked") {

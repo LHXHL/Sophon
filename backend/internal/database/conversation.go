@@ -35,6 +35,8 @@ type Conversation struct {
 	UpdatedAt            time.Time `json:"updatedAt"`
 }
 
+const ConversationKindAssetTriage = "asset_triage"
+
 type Message struct {
 	ID               string
 	ConversationID   string
@@ -90,6 +92,49 @@ func (db *DB) CreateConversation(ctx context.Context, conversation Conversation)
 	return nil
 }
 
+func (db *DB) EnsureProjectAssetTriageConversation(
+	ctx context.Context,
+	projectID string,
+	ownerUserID string,
+) (*Conversation, error) {
+	projectID = strings.TrimSpace(projectID)
+	ownerUserID = strings.TrimSpace(ownerUserID)
+	if projectID == "" || ownerUserID == "" {
+		return nil, fmt.Errorf("资产 Triage 会话缺少项目或用户")
+	}
+	conversationID := "asset-triage-" + projectID
+	now := time.Now().UTC().Unix()
+	var projectName string
+	if err := db.QueryRowContext(
+		ctx,
+		`SELECT name FROM projects WHERE id = ? AND owner_user_id = ?`,
+		projectID,
+		ownerUserID,
+	).Scan(&projectName); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(projectName) == "" {
+		projectName = "项目"
+	}
+	if _, err := db.ExecContext(
+		ctx,
+		`INSERT OR IGNORE INTO conversations (
+			id, owner_user_id, project_id, asset_id, execution_lane, kind,
+			parent_conversation_id, batch_id, agent_role_id, title, created_at, updated_at
+		) VALUES (?, ?, ?, '', '', ?, '', '', '', ?, ?, ?)`,
+		conversationID,
+		ownerUserID,
+		projectID,
+		ConversationKindAssetTriage,
+		projectName+" · 资产探测",
+		now,
+		now,
+	); err != nil {
+		return nil, fmt.Errorf("create asset triage conversation: %w", err)
+	}
+	return db.GetConversation(ctx, conversationID, ownerUserID)
+}
+
 func (db *DB) ListConversations(ctx context.Context, ownerUserID string, limit int) ([]Conversation, error) {
 	items, _, err := db.ListConversationsPage(ctx, ownerUserID, limit, "")
 	return items, err
@@ -118,8 +163,8 @@ func (db *DB) ListConversationsPage(
 			 ORDER BY message.created_at DESC, message.rowid DESC
 			 LIMIT 1), '') AS last_user_message
 		FROM conversations
-		WHERE owner_user_id = ? AND parent_conversation_id = ''`
-	args := []interface{}{ownerUserID}
+		WHERE owner_user_id = ? AND parent_conversation_id = '' AND kind <> ?`
+	args := []interface{}{ownerUserID, ConversationKindAssetTriage}
 	if beforeConversationID = strings.TrimSpace(beforeConversationID); beforeConversationID != "" {
 		var updatedAt int64
 		var ordering int64
@@ -547,6 +592,13 @@ func (db *DB) DeleteConversations(
 		`DELETE FROM conversation_batches
 		 WHERE owner_user_id = ? AND parent_conversation_id IN (`+placeholders(len(ids))+`)`,
 		buildIDArgs([]interface{}{ownerUserID}, ids)...,
+	); err != nil {
+		return 0, err
+	}
+	if _, err := tx.ExecContext(
+		ctx,
+		`DELETE FROM agent_runs WHERE conversation_id IN (`+placeholders(len(ids))+`)`,
+		buildIDArgs(nil, ids)...,
 	); err != nil {
 		return 0, err
 	}

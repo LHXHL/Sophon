@@ -84,7 +84,7 @@ func (db *DB) ProjectSummary(
 		{`SELECT COUNT(*) FROM assets
 		  WHERE project_id = ?
 		    AND LOWER(TRIM(kind)) IN ('domain', 'ip', 'url', 'source')`, &counts.Assets},
-		{`SELECT COUNT(*) FROM conversations WHERE project_id = ?`, &counts.Conversations},
+		{`SELECT COUNT(*) FROM conversations WHERE project_id = ? AND kind <> 'asset_triage'`, &counts.Conversations},
 		{`SELECT COUNT(*) FROM vulnerabilities WHERE project_id = ?`, &counts.Vulnerabilities},
 	}
 	for _, query := range queries {
@@ -219,7 +219,7 @@ func (db *DB) ListProjectsWithCountsPage(
 			(SELECT COUNT(*) FROM assets a
 			 WHERE a.project_id = p.id
 			   AND LOWER(TRIM(a.kind)) IN ('domain', 'ip', 'url', 'source')),
-			(SELECT COUNT(*) FROM conversations c WHERE c.project_id = p.id),
+			(SELECT COUNT(*) FROM conversations c WHERE c.project_id = p.id AND c.kind <> 'asset_triage'),
 			(SELECT COUNT(*) FROM vulnerabilities v WHERE v.project_id = p.id),
 			COALESCE(SUM(t.prompt_tokens), 0),
 			COALESCE(SUM(t.completion_tokens), 0),
@@ -362,7 +362,7 @@ func (db *DB) ListProjectsWithCountsOffset(
 			(SELECT COUNT(*) FROM assets a
 			 WHERE a.project_id = p.id
 			   AND LOWER(TRIM(a.kind)) IN ('domain', 'ip', 'url', 'source')),
-			(SELECT COUNT(*) FROM conversations c WHERE c.project_id = p.id),
+			(SELECT COUNT(*) FROM conversations c WHERE c.project_id = p.id AND c.kind <> 'asset_triage'),
 			(SELECT COUNT(*) FROM vulnerabilities v WHERE v.project_id = p.id),
 			COALESCE(SUM(t.prompt_tokens), 0),
 			COALESCE(SUM(t.completion_tokens), 0),
@@ -613,7 +613,7 @@ func (db *DB) ListProjectConversations(
 		`SELECT id, owner_user_id, project_id, asset_id, execution_lane, kind, parent_conversation_id,
 			batch_id, agent_role_id, title, created_at, updated_at
 		 FROM conversations
-		 WHERE project_id = ? AND owner_user_id = ?
+		 WHERE project_id = ? AND owner_user_id = ? AND kind <> 'asset_triage'
 		 ORDER BY updated_at DESC`,
 		projectID,
 		ownerUserID,
@@ -663,7 +663,8 @@ func (db *DB) ListProjectConversationsPage(
 	if err := db.QueryRowContext(
 		ctx,
 		`SELECT COUNT(*) FROM conversations
-		 WHERE project_id = ? AND owner_user_id = ? AND parent_conversation_id = ''`,
+		 WHERE project_id = ? AND owner_user_id = ? AND parent_conversation_id = ''
+		   AND kind <> 'asset_triage'`,
 		projectID,
 		ownerUserID,
 	).Scan(&total); err != nil {
@@ -676,6 +677,7 @@ func (db *DB) ListProjectConversationsPage(
 			batch_id, agent_role_id, title, created_at, updated_at
 		 FROM conversations
 		 WHERE project_id = ? AND owner_user_id = ? AND parent_conversation_id = ''
+		   AND kind <> 'asset_triage'
 		 ORDER BY updated_at DESC, rowid DESC
 		 LIMIT ? OFFSET ?`,
 		projectID,

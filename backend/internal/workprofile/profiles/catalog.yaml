@@ -1,0 +1,223 @@
+profiles:
+  - id: legacy_auto
+    version: 1
+    name: Legacy Auto
+    description: 保持现有 Web 与源码链路行为
+    asset_kinds: [ip, domain, url, source]
+    surface_kinds: [http, repository]
+    prompt_template: legacy
+    tool_policy: legacy
+    coverage_schema: legacy
+    evidence_schema: legacy
+    resource_class: network
+    budget:
+      minutes: 0
+      hypotheses: 0
+      active_hypotheses: 10
+      worker_minutes: 60
+      worker_tool_calls: 300
+    enabled: true
+    legacy: true
+    planner_instruction: 继承现有规划规则，不额外改变工作方法。
+    worker_instruction: 继承现有 Worker 规则，不额外改变工作方法。
+
+  - id: web_pentest
+    version: 1
+    name: Web 渗透
+    description: HTTP、域名、IP 与 Web 应用测试
+    asset_kinds: [ip, domain, url]
+    surface_kinds: [http]
+    prompt_template: web-pentest-v1
+    tool_policy: web-pentest-v1
+    coverage_schema: http-v1
+    evidence_schema: http-evidence-v1
+    resource_class: network
+    budget:
+      minutes: 120
+      hypotheses: 30
+      active_hypotheses: 10
+      worker_minutes: 0
+      worker_tool_calls: 0
+    enabled: true
+    planner_instruction: 围绕 HTTP 暴露面、参数、认证上下文和权限边界规划可验证任务。
+    worker_instruction: 使用 HTTP 请求与响应、状态差异和权限变化提供可复核证据。
+
+  - id: source_audit
+    version: 1
+    name: 源码审计
+    description: 源码、依赖、配置与数据流审计
+    asset_kinds: [source]
+    surface_kinds: [repository, archive]
+    prompt_template: source-audit-v1
+    tool_policy: source-readonly-v1
+    coverage_schema: source-dataflow-v1
+    evidence_schema: source-location-v1
+    resource_class: cpu
+    budget:
+      minutes: 0
+      hypotheses: 0
+      active_hypotheses: 10
+      worker_minutes: 120
+      worker_tool_calls: 600
+    enabled: true
+    planner_instruction: 围绕入口、Source、Sink、鉴权边界和依赖风险规划源码级任务。
+    worker_instruction: 证据必须定位到文件、行号、函数和必要的数据流；静态候选不得写成已利用漏洞。
+    denied_tool_names:
+      - sqlmap
+      - nuclei
+      - httpx
+      - katana
+      - dirsearch
+      - naabu
+      - masscan
+      - nmap
+      - ksubdomain
+      - urlfinder
+      - wafw00f
+      - whatweb
+      - hydra
+      - impacket
+      - nbtscan
+      - suo5
+      - godzilla
+      - payload_factory
+      - dnslog
+      - host-collision
+      - bypass-403
+
+  - id: binary_static
+    version: 1
+    name: 二进制静态分析
+    description: 文件格式、符号、依赖、保护与反编译分析
+    asset_kinds: [artifact]
+    artifact_kinds: [elf, pe, apk, jar, container, firmware, archive]
+    surface_kinds: [binary, container, archive]
+    prompt_template: binary-static-v1
+    tool_policy: binary-static-v1
+    coverage_schema: binary-static-v1
+    evidence_schema: binary-location-v1
+    resource_class: cpu
+    budget:
+      minutes: 0
+      hypotheses: 0
+      active_hypotheses: 10
+      worker_minutes: 90
+      worker_tool_calls: 400
+    enabled: true
+    planner_instruction: 围绕文件格式、入口点、危险导入、保护机制、反编译和依赖关系规划任务。
+    worker_instruction: 证据必须包含样本哈希，并尽量定位函数、符号、RVA 或输入偏移；不得在宿主机执行样本。
+    denied_tool_names:
+      - sqlmap
+      - nuclei
+      - httpx
+      - katana
+      - dirsearch
+      - naabu
+      - masscan
+      - nmap
+      - ksubdomain
+      - urlfinder
+      - wafw00f
+      - whatweb
+      - hydra
+      - impacket
+      - nbtscan
+      - suo5
+      - godzilla
+      - payload_factory
+      - dnslog
+      - host-collision
+      - bypass-403
+
+  - id: binary_dynamic
+    version: 1
+    name: 二进制动态分析
+    description: 沙箱运行与动态行为分析
+    asset_kinds: [artifact]
+    artifact_kinds: [elf, pe, apk, jar, container, firmware]
+    surface_kinds: [binary, container]
+    prompt_template: binary-dynamic-v1
+    tool_policy: binary-sandbox-v1
+    coverage_schema: binary-dynamic-v1
+    evidence_schema: binary-runtime-v1
+    resource_class: sandbox
+    budget:
+      minutes: 0
+      hypotheses: 0
+      active_hypotheses: 4
+      worker_minutes: 30
+      worker_tool_calls: 200
+    enabled: false
+    planner_instruction: 只在沙箱能力明确可用时规划动态行为验证。
+    worker_instruction: 所有执行必须进入沙箱，默认禁止联网和宿主机访问。
+    denied_tool_names:
+      - exec
+      - execute-python-script
+      - install-python-package
+      - sqlmap
+      - nuclei
+      - httpx
+      - katana
+      - dirsearch
+      - naabu
+      - masscan
+      - nmap
+      - ksubdomain
+      - urlfinder
+      - wafw00f
+      - whatweb
+      - hydra
+      - impacket
+      - nbtscan
+      - suo5
+      - godzilla
+      - payload_factory
+      - dnslog
+      - host-collision
+      - bypass-403
+
+  - id: project_correlation
+    version: 1
+    name: 项目级关联
+    description: 跨资产关联、攻击链与报告汇总
+    asset_kinds: []
+    surface_kinds: [project]
+    prompt_template: project-correlation-v1
+    tool_policy: project-readonly-v1
+    coverage_schema: project-correlation-v1
+    evidence_schema: project-reference-v1
+    resource_class: cpu
+    budget:
+      minutes: 0
+      hypotheses: 0
+      active_hypotheses: 10
+      worker_minutes: 60
+      worker_tool_calls: 300
+    enabled: true
+    planner_instruction: 只处理跨资产关系、证据合并和项目级结论，不重新执行单资产测试。
+    worker_instruction: 结论必须引用已有资产、事实、测试或 Finding，不把推测写成已验证结果。
+    denied_tool_names:
+      - exec
+      - execute-python-script
+      - install-python-package
+      - sqlmap
+      - nuclei
+      - httpx
+      - katana
+      - dirsearch
+      - naabu
+      - masscan
+      - nmap
+      - ksubdomain
+      - urlfinder
+      - wafw00f
+      - whatweb
+      - hydra
+      - impacket
+      - nbtscan
+      - suo5
+      - godzilla
+      - payload_factory
+      - dnslog
+      - host-collision
+      - bypass-403

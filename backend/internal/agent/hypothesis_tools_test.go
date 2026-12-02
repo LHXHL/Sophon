@@ -1,6 +1,8 @@
 package agent
 
 import (
+	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -66,6 +68,446 @@ func TestProjectHypothesisPlannerWorkerFlow(t *testing.T) {
 	intentNode, err := service.db.GetProjectGraphNode(ctx, items[0].IntentID, "project-tools")
 	if err != nil || intentNode == nil || intentNode.Status != "done" {
 		t.Fatalf("完成 Hypothesis 后 Graph Intent 应同步 done: %+v err=%v", intentNode, err)
+	}
+}
+
+func TestAuditHypothesisDAGStartsWithInventoryAndUnlocksByFacts(t *testing.T) {
+	service, ctx := openProjectToolService(t, true)
+	now := time.Now().UTC()
+	if err := service.db.CreateAsset(ctx, database.Asset{
+		ID: "asset-audit-dag", ProjectID: "project-tools", OwnerUserID: "user-1",
+		Name: "源码", Kind: "source", Value: "/workspace/source",
+		Status: "active", CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("创建源码资产失败: %v", err)
+	}
+	if err := service.db.CreateProjectGraphNode(ctx, database.GraphNode{
+		ID: "intent-route-producer", ProjectID: "project-tools", Kind: "intent",
+		Title: "路由映射", Status: "open", AssetID: "asset-audit-producer",
+		CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("创建映射 intent 失败: %v", err)
+	}
+	out, err := invokeProjectTool(t, service, ctx, "project_plan_hypotheses", map[string]interface{}{
+		"hypotheses_json": `[
+			{"asset_id":"asset-audit-dag","dimension":"源码包结构与依赖信息收集","technique":"inventory","analysis_phase":"inventory","produces":["infra/artifact/inventory"],"rationale":"先建立程序模型","expected_evidence":"依赖和配置清单","priority":95},
+			{"asset_id":"asset-audit-dag","dimension":"Controller 路由与鉴权映射","technique":"mapping","analysis_phase":"mapping","requires":["infra/artifact/inventory"],"produces":["business/route/inventory"],"rationale":"基于信息收集规划","expected_evidence":"路由和鉴权规则","priority":90},
+			{"asset_id":"asset-audit-dag","dimension":"SQL Sink 审计","technique":"sink","analysis_phase":"analysis","requires":["business/route/inventory"],"rationale":"基于入口和 Sink 审计","expected_evidence":"Source 到 Sink 路径","priority":85}
+		]`,
+	})
+	if err != nil || !strings.Contains(out, "写入 1 个") {
+		t.Fatalf("首批审计只能写入 Inventory: %q err=%v", out, err)
+	}
+	inventory, err := service.db.GetProjectTestResult(
+		ctx,
+		"project-tools",
+		"asset-audit-dag",
+		"源码包结构与依赖信息收集",
+		"inventory",
+	)
+	if err != nil || inventory == nil ||
+		inventory.AnalysisPhase != "inventory" ||
+		inventory.ExecutionState != database.ProjectExecutionOpen ||
+		inventory.ExecutionScope != database.ProjectExecutionScopeArtifact ||
+		inventory.ScopeKey != "asset:asset-audit-dag" {
+		t.Fatalf("Inventory 假设错误: %+v err=%v", inventory, err)
+	}
+	inventoryIntent, err := service.db.GetProjectGraphNode(ctx, inventory.IntentID, "project-tools")
+	if err != nil || inventoryIntent == nil || inventoryIntent.Status != "open" {
+		t.Fatalf("Inventory intent 状态应为 open: %+v err=%v", inventoryIntent, err)
+	}
+	if _, err := invokeProjectTool(t, service, ctx, "project_record_fact", map[string]interface{}{
+		"asset_id":  "asset-audit-dag",
+		"intent_id": inventory.IntentID,
+		"key":       auditFactArtifactInventory,
+		"summary":   "已生成源码包结构",
+		"body":      "依赖和配置清单已落库",
+	}); err == nil || !strings.Contains(err.Error(), "必须提供 evidence") {
+		t.Fatalf("审计依赖 Fact 缺少证据时应拒绝: %v", err)
+	}
+	if _, err := service.db.UpsertProjectFact(ctx, database.ProjectFact{
+		ID: "fact-similar-inventory", ProjectID: "project-tools", AssetID: "asset-audit-dag",
+		FactType: "general", Key: "infra/artifact/old-inventory",
+		Value: "已解包", Summary: "已生成源码包结构", Body: "旧包结构清单",
+		Evidence: "旧解包结果", Confidence: 90, CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("创建相似 Fact 失败: %v", err)
+	}
+	if _, err := invokeProjectTool(t, service, ctx, "project_record_fact", map[string]interface{}{
+		"asset_id":   "asset-audit-dag",
+		"intent_id":  inventory.IntentID,
+		"key":        auditFactArtifactInventory,
+		"summary":    "已生成源码包结构",
+		"body":       "依赖和配置清单已落库",
+		"evidence":   "解包结果与依赖清单",
+		"confidence": 90,
+	}); err != nil {
+		t.Fatalf("写入 Inventory Fact 失败: %v", err)
+	}
+	exactInventoryFact, err := service.db.GetProjectFactByKey(
+		ctx,
+		"project-tools",
+		"asset-audit-dag",
+		auditFactArtifactInventory,
+	)
+	if err != nil || exactInventoryFact == nil {
+		t.Fatalf("审计依赖 Fact 必须保留精确 key: %+v err=%v", exactInventoryFact, err)
+	}
+	out, err = invokeProjectTool(t, service, ctx, "project_plan_hypotheses", map[string]interface{}{
+		"hypotheses_json": `[
+			{"asset_id":"asset-audit-dag","dimension":"Controller 映射第二轮","technique":"mapping2","analysis_phase":"mapping","requires":["infra/artifact/inventory"],"produces":["business/route/inventory"],"rationale":"已具备包结构","expected_evidence":"路由清单","priority":90},
+			{"asset_id":"asset-audit-dag","dimension":"SQL Sink 第二轮","technique":"sink2","analysis_phase":"analysis","requires":["business/route/inventory"],"rationale":"等待路由清单","expected_evidence":"注入路径","priority":85}
+		]`,
+	})
+	if err != nil || !strings.Contains(out, "写入 2 个") {
+		t.Fatalf("第二轮审计假设写入失败: %q err=%v", out, err)
+	}
+	sink, err := service.db.GetProjectTestResult(
+		ctx,
+		"project-tools",
+		"asset-audit-dag",
+		"SQL Sink 第二轮",
+		"sink2",
+	)
+	if err != nil || sink == nil ||
+		sink.Status != "blocked" ||
+		sink.ExecutionState != database.ProjectExecutionBlocked {
+		t.Fatalf("缺少依赖的 Sink 假设应 blocked: %+v err=%v", sink, err)
+	}
+	mapping, err := service.db.GetProjectTestResult(
+		ctx,
+		"project-tools",
+		"asset-audit-dag",
+		"Controller 映射第二轮",
+		"mapping2",
+	)
+	if err != nil || mapping == nil {
+		t.Fatalf("读取映射假设失败: %+v err=%v", mapping, err)
+	}
+	factOut, err := invokeProjectTool(t, service, ctx, "project_record_fact", map[string]interface{}{
+		"asset_id":   "asset-audit-dag",
+		"intent_id":  mapping.IntentID,
+		"key":        "business/route/inventory",
+		"summary":    "路由与鉴权清单已落库",
+		"body":       "Controller 和匿名入口清单",
+		"evidence":   "Controller 注解与匿名访问矩阵",
+		"confidence": 90,
+	})
+	if err != nil || !strings.Contains(factOut, "已解锁 1 个") {
+		t.Fatalf("写入路由 Fact 应自动解锁 Sink 假设: %q err=%v", factOut, err)
+	}
+	sink, err = service.db.GetProjectTestResult(
+		ctx,
+		"project-tools",
+		"asset-audit-dag",
+		"SQL Sink 第二轮",
+		"sink2",
+	)
+	if err != nil || sink == nil ||
+		sink.Status != "untested" ||
+		sink.ExecutionState != database.ProjectExecutionOpen {
+		t.Fatalf("依赖满足后 Sink 假设应 open: %+v err=%v", sink, err)
+	}
+}
+
+func TestAuditFactReleaseDoesNotReopenAccessBlockedHypothesis(t *testing.T) {
+	service, ctx := openProjectToolService(t, true)
+	now := time.Now().UTC()
+	if err := service.db.CreateAsset(ctx, database.Asset{
+		ID: "asset-audit-access-block", ProjectID: "project-tools", OwnerUserID: "user-1",
+		Name: "源码", Kind: "source", Value: "/workspace/source",
+		Status: "active", CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("创建源码资产失败: %v", err)
+	}
+	saved, err := service.db.UpsertProjectTestResult(ctx, database.ProjectTestResult{
+		ProjectID:      "project-tools",
+		AssetID:        "asset-audit-access-block",
+		Dimension:      "依赖待处理",
+		Technique:      "mapping",
+		Status:         "blocked",
+		ExecutionState: database.ProjectExecutionBlocked,
+		StateReason:    database.AssetAccessBlockedReasonPrefix + ": waf",
+		Requires:       []string{auditFactArtifactInventory},
+		CreatedAt:      now,
+	})
+	if err != nil {
+		t.Fatalf("创建访问阻断假设失败: %v", err)
+	}
+	if _, err := service.db.UpsertProjectFact(ctx, database.ProjectFact{
+		ID: "fact-artifact-inventory-access-block", ProjectID: "project-tools",
+		AssetID: "asset-audit-access-block", FactType: "general",
+		Key: auditFactArtifactInventory, Value: "已解包",
+		Summary: "已生成源码包结构", Body: "依赖和配置清单已落库",
+		CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("写入 Inventory Fact 失败: %v", err)
+	}
+	released, err := service.releaseDependentAuditHypotheses(
+		ctx,
+		"project-tools",
+		database.ProjectFact{
+			AssetID: "asset-audit-access-block",
+			Key:     auditFactArtifactInventory,
+		},
+	)
+	if err != nil || len(released) != 0 {
+		t.Fatalf("资产访问阻断任务不应被事实解锁: released=%d err=%v", len(released), err)
+	}
+	current, err := service.db.GetProjectTestResultByID(ctx, "project-tools", saved.ID)
+	if err != nil || current == nil ||
+		current.Status != "blocked" ||
+		current.ExecutionState != database.ProjectExecutionBlocked ||
+		!database.IsAssetAccessBlockedReason(current.StateReason) {
+		t.Fatalf("访问阻断状态被错误覆盖: %+v err=%v", current, err)
+	}
+}
+
+func TestAuditHypothesisRejectsInvalidDependencyKey(t *testing.T) {
+	service, ctx := openProjectToolService(t, true)
+	now := time.Now().UTC()
+	if err := service.db.CreateAsset(ctx, database.Asset{
+		ID: "asset-audit-invalid-key", ProjectID: "project-tools", OwnerUserID: "user-1",
+		Name: "源码", Kind: "source", Value: "/workspace/source",
+		Status: "active", CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("创建源码资产失败: %v", err)
+	}
+	_, err := invokeProjectTool(t, service, ctx, "project_plan_hypotheses", map[string]interface{}{
+		"hypotheses_json": `[{
+			"asset_id":"asset-audit-invalid-key",
+			"dimension":"路由映射",
+			"technique":"mapping",
+			"analysis_phase":"mapping",
+			"requires":["unknown/category"],
+			"rationale":"验证依赖 key 校验",
+			"expected_evidence":"路由清单"
+		}]`,
+	})
+	if err == nil || !strings.Contains(err.Error(), "requires 无效") {
+		t.Fatalf("非法依赖 key 应被拒绝: %v", err)
+	}
+}
+
+func TestAuditDependencyFactRequiresDeclaredProducerAndExactAsset(t *testing.T) {
+	service, ctx := openProjectToolService(t, true)
+	now := time.Now().UTC()
+	var err error
+	if err := service.db.CreateAsset(ctx, database.Asset{
+		ID: "asset-audit-producer", ProjectID: "project-tools", OwnerUserID: "user-1",
+		Name: "源码", Kind: "source", Value: "/workspace/source",
+		Status: "active", CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("创建源码资产失败: %v", err)
+	}
+	if err := service.db.CreateProjectGraphNode(ctx, database.GraphNode{
+		ID: "intent-route-producer", ProjectID: "project-tools", Kind: "intent",
+		Title: "路由映射", Status: "open", AssetID: "asset-audit-producer",
+		CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("创建映射 intent 失败: %v", err)
+	}
+	_, err = service.db.UpsertProjectTestResult(ctx, database.ProjectTestResult{
+		ProjectID: "project-tools", AssetID: "asset-audit-producer",
+		Dimension: "路由映射", Technique: "mapping", IntentID: "intent-route-producer",
+		Status: "untested", ExecutionState: database.ProjectExecutionOpen,
+		Produces: []string{"business/route/inventory"}, CreatedAt: now,
+	})
+	if err != nil {
+		t.Fatalf("创建映射假设失败: %v", err)
+	}
+	if _, err := service.db.UpsertProjectTestResult(ctx, database.ProjectTestResult{
+		ProjectID: "project-tools", AssetID: "asset-audit-producer",
+		Dimension: "等待 Inventory", Technique: "wait-inventory", IntentID: "intent-wait-inventory",
+		Status: "blocked", ExecutionState: database.ProjectExecutionBlocked,
+		StateReason: "dependency_wait:" + auditFactArtifactInventory,
+		Requires:    []string{auditFactArtifactInventory}, CreatedAt: now,
+	}); err != nil {
+		t.Fatalf("创建依赖假设失败: %v", err)
+	}
+	_, err = invokeProjectTool(t, service, ctx, "project_record_fact", map[string]interface{}{
+		"asset_id":   "asset-audit-producer",
+		"intent_id":  "intent-route-producer",
+		"key":        auditFactArtifactInventory,
+		"summary":    "伪造 Inventory",
+		"body":       "未由 Inventory 任务产出",
+		"evidence":   "不属于当前 intent",
+		"confidence": 90,
+	})
+	if err == nil || !strings.Contains(err.Error(), "未声明产出") {
+		t.Fatalf("非声明产出的依赖 Fact 应被拒绝: %v", err)
+	}
+
+	if err := service.db.CreateProjectGraphNode(ctx, database.GraphNode{
+		ID: "intent-project-inventory", ProjectID: "project-tools", Kind: "intent",
+		Title: "项目级 Inventory", Status: "open", CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("创建项目级 intent 失败: %v", err)
+	}
+	_, err = service.db.UpsertProjectTestResult(ctx, database.ProjectTestResult{
+		ProjectID: "project-tools", AssetID: "",
+		Dimension: "项目级 Inventory", Technique: "project-inventory",
+		IntentID: "intent-project-inventory", Status: "untested",
+		ExecutionState: database.ProjectExecutionOpen,
+		Produces:       []string{auditFactArtifactInventory}, CreatedAt: now,
+	})
+	if err != nil {
+		t.Fatalf("创建项目级 Inventory 假设失败: %v", err)
+	}
+	projectFact, err := service.consolidateFactExactKey(ctx, "project-tools", database.ProjectFact{
+		ID: "fact-project-inventory", ProjectID: "project-tools", AssetID: "",
+		FactType: "general", Key: auditFactArtifactInventory,
+		Summary: "项目级 Inventory", Body: "项目公共清单", Evidence: "项目级证据",
+		Relation: "intent:intent-project-inventory", Confidence: 90,
+		CreatedAt: now, UpdatedAt: now,
+	})
+	if err != nil || projectFact.Fact == nil {
+		t.Fatalf("写入项目级 Inventory Fact 失败: %v", err)
+	}
+	released, err := service.releaseDependentAuditHypotheses(
+		ctx,
+		"project-tools",
+		*projectFact.Fact,
+	)
+	if err != nil || len(released) != 0 {
+		t.Fatalf("项目级 Fact 不应解锁资产级依赖: released=%d err=%v", len(released), err)
+	}
+}
+
+func TestAuditDependencyReleaseReturnsOriginConversation(t *testing.T) {
+	service, ctx := openProjectToolService(t, true)
+	now := time.Now().UTC()
+	if err := service.db.CreateAsset(ctx, database.Asset{
+		ID: "asset-audit-release-conversation", ProjectID: "project-tools", OwnerUserID: "user-1",
+		Name: "源码", Kind: "source", Value: "/workspace/source",
+		Status: "active", CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("创建源码资产失败: %v", err)
+	}
+	for _, node := range []database.GraphNode{
+		{
+			ID: "intent-route-release-source", ProjectID: "project-tools", Kind: "intent",
+			Title: "路由清单", Status: "open", AssetID: "asset-audit-release-conversation",
+			CreatedAt: now, UpdatedAt: now,
+		},
+		{
+			ID: "intent-route-release-dependent", ProjectID: "project-tools", Kind: "intent",
+			Title: "SQL Sink", Status: "blocked", AssetID: "asset-audit-release-conversation",
+			CreatedAt: now, UpdatedAt: now,
+		},
+	} {
+		if err := service.db.CreateProjectGraphNode(ctx, node); err != nil {
+			t.Fatalf("创建 intent 失败: %v", err)
+		}
+	}
+	if _, err := service.db.UpsertProjectTestResult(ctx, database.ProjectTestResult{
+		ProjectID: "project-tools", AssetID: "asset-audit-release-conversation",
+		Dimension: "路由清单", Technique: "mapping", IntentID: "intent-route-release-source",
+		Status: "untested", ExecutionState: database.ProjectExecutionOpen,
+		Produces: []string{"business/route/inventory"}, CreatedAt: now,
+	}); err != nil {
+		t.Fatalf("创建生产假设失败: %v", err)
+	}
+	if _, err := service.db.UpsertProjectTestResult(ctx, database.ProjectTestResult{
+		ProjectID: "project-tools", AssetID: "asset-audit-release-conversation",
+		Dimension: "SQL Sink", Technique: "sink", IntentID: "intent-route-release-dependent",
+		Status: "blocked", ExecutionState: database.ProjectExecutionBlocked,
+		StateReason:          "dependency_wait:business/route/inventory",
+		Requires:             []string{"business/route/inventory"},
+		OriginConversationID: "conv-audit-other", CreatedAt: now,
+	}); err != nil {
+		t.Fatalf("创建依赖假设失败: %v", err)
+	}
+	decision, err := service.consolidateFactExactKey(ctx, "project-tools", database.ProjectFact{
+		ID: "fact-route-release", ProjectID: "project-tools",
+		AssetID: "asset-audit-release-conversation", FactType: "general",
+		Key: "business/route/inventory", Summary: "路由清单",
+		Body: "Controller 与鉴权清单", Evidence: "源码映射结果",
+		Relation: "intent:intent-route-release-source", Confidence: 90,
+		CreatedAt: now, UpdatedAt: now,
+	})
+	if err != nil || decision.Fact == nil {
+		t.Fatalf("写入路由 Fact 失败: %v", err)
+	}
+	released, err := service.releaseDependentAuditHypotheses(ctx, "project-tools", *decision.Fact)
+	if err != nil || len(released) != 1 ||
+		released[0].OriginConversationID != "conv-audit-other" {
+		t.Fatalf("依赖释放应返回原会话: %+v err=%v", released, err)
+	}
+}
+
+func TestAuditInventoryPlanningIsPerAsset(t *testing.T) {
+	service, ctx := openProjectToolService(t, true)
+	now := time.Now().UTC()
+	for _, asset := range []database.Asset{
+		{
+			ID: "asset-audit-inventory-a", ProjectID: "project-tools", OwnerUserID: "user-1",
+			Name: "源码 A", Kind: "source", Value: "/workspace/source-a",
+			Status: "active", CreatedAt: now, UpdatedAt: now,
+		},
+		{
+			ID: "asset-audit-inventory-b", ProjectID: "project-tools", OwnerUserID: "user-1",
+			Name: "源码 B", Kind: "source", Value: "/workspace/source-b",
+			Status: "active", CreatedAt: now, UpdatedAt: now,
+		},
+	} {
+		if err := service.db.CreateAsset(ctx, asset); err != nil {
+			t.Fatalf("创建源码资产失败: %v", err)
+		}
+	}
+	out, err := invokeProjectTool(t, service, ctx, "project_plan_hypotheses", map[string]interface{}{
+		"hypotheses_json": `[
+			{"asset_id":"asset-audit-inventory-a","dimension":"源码 A Inventory","technique":"inventory","analysis_phase":"inventory","produces":["infra/artifact/inventory"],"rationale":"建立 A 的程序模型","expected_evidence":"A 清单","priority":95},
+			{"asset_id":"asset-audit-inventory-b","dimension":"源码 B Inventory","technique":"inventory","analysis_phase":"inventory","produces":["infra/artifact/inventory"],"rationale":"建立 B 的程序模型","expected_evidence":"B 清单","priority":95}
+		]`,
+	})
+	if err != nil || !strings.Contains(out, "写入 2 个") {
+		t.Fatalf("不同源码资产应各自拥有 Inventory: %q err=%v", out, err)
+	}
+}
+
+func TestAuditInventoryFactAutoRegistersProducerKey(t *testing.T) {
+	service, ctx := openProjectToolService(t, true)
+	now := time.Now().UTC()
+	if err := service.db.CreateProjectGraphNode(ctx, database.GraphNode{
+		ID: "intent-auto-produces", ProjectID: "project-tools", Kind: "intent",
+		Title: "源码 Inventory", Status: "open", CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("创建 inventory intent 失败: %v", err)
+	}
+	hypothesis, err := service.db.UpsertProjectTestResult(ctx, database.ProjectTestResult{
+		ProjectID: "project-tools", AssetID: "",
+		Dimension: "源码 Inventory", Technique: "inventory",
+		IntentID: "intent-auto-produces", Status: "untested",
+		ExecutionState: database.ProjectExecutionOpen,
+		AnalysisPhase:  "inventory", CreatedAt: now,
+	})
+	if err != nil {
+		t.Fatalf("创建 inventory hypothesis 失败: %v", err)
+	}
+	if _, err := invokeProjectTool(t, service, ctx, "project_record_fact", map[string]interface{}{
+		"intent_id":  hypothesis.IntentID,
+		"key":        "infra/route/inventory",
+		"summary":    "路由清单",
+		"body":       "Controller 路由与鉴权映射",
+		"evidence":   "javap 与源码映射",
+		"confidence": 95,
+	}); err != nil {
+		t.Fatalf("写入 Inventory Fact 失败: %v", err)
+	}
+	hypothesis, err = service.db.GetProjectTestResultByID(ctx, "project-tools", hypothesis.ID)
+	if err != nil || hypothesis == nil {
+		t.Fatalf("读取 inventory hypothesis 失败: %+v err=%v", hypothesis, err)
+	}
+	found := false
+	for _, key := range hypothesis.Produces {
+		if key == "infra/route/inventory" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("实际产出的 Fact key 未登记到 produces: %+v", hypothesis.Produces)
 	}
 }
 
@@ -169,6 +611,121 @@ func TestProjectPlanHypothesesSkipsNormalizedDuplicateDimensions(t *testing.T) {
 	items, err := service.db.ListProjectHypotheses(ctx, "project-tools", "untested", 10)
 	if err != nil || len(items) != 1 {
 		t.Fatalf("重复假设数量错误: %+v err=%v", items, err)
+	}
+}
+
+func TestPendingVulnerabilityDraftCanBeFindingReference(t *testing.T) {
+	service, ctx := openProjectToolService(t, true)
+	now := time.Now().UTC()
+	if err := service.db.CreateAsset(ctx, database.Asset{
+		ID: "asset-draft-ref", ProjectID: "project-tools", OwnerUserID: "user-1",
+		Name: "草稿引用", Kind: "url", Value: "https://draft.example/",
+		Status: "active", CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("创建资产失败: %v", err)
+	}
+	finding := database.Vulnerability{
+		ID: "draft-pending-finding", ProjectID: "project-tools",
+		AssetID: "asset-draft-ref", OwnerUserID: "user-1",
+		Title: "待编写漏洞", Severity: "high", Target: "https://draft.example/",
+		VulnerabilityType: "信息泄露",
+	}
+	payload, err := json.Marshal(finding)
+	if err != nil {
+		t.Fatalf("编码草稿失败: %v", err)
+	}
+	draft, err := service.db.CreateOrGetVulnerabilityReportDraft(
+		ctx,
+		database.VulnerabilityReportDraft{
+			ID: "draft-pending-finding", ProjectID: "project-tools",
+			OwnerUserID: "user-1", Fingerprint: "draft-reference-fingerprint",
+			ConversationID: "conv-tools", HypothesisID: "hypothesis-draft-ref",
+			Payload: string(payload), Status: database.VulnerabilityDraftStatusPending,
+			CreatedAt: now,
+		},
+	)
+	if err != nil {
+		t.Fatalf("创建草稿失败: %v", err)
+	}
+	resolved, pending, err := service.validateProjectFindingOrDraftReference(
+		ctx,
+		"project-tools",
+		"user-1",
+		draft.ID,
+		"asset-draft-ref",
+		"hypothesis-draft-ref",
+	)
+	if err != nil || !pending || resolved != draft.ID {
+		t.Fatalf("pending draft 应可作为临时 finding 引用: resolved=%q pending=%t err=%v", resolved, pending, err)
+	}
+	if _, _, err := service.validateProjectFindingOrDraftReference(
+		ctx,
+		"project-tools",
+		"user-1",
+		draft.ID,
+		"other-asset",
+		"hypothesis-draft-ref",
+	); err == nil {
+		t.Fatal("跨资产草稿引用应被拒绝")
+	}
+}
+
+func TestConvergencePlanningUsesOriginalHypothesisRecheck(t *testing.T) {
+	service, ctx := openProjectToolService(t, true)
+	now := time.Now().UTC()
+	if err := service.db.CreateAsset(ctx, database.Asset{
+		ID: "asset-recheck-tool", ProjectID: "project-tools", OwnerUserID: "user-1",
+		Name: "复核资产", Kind: "url", Value: "https://recheck.example/",
+		Status: "active", Criticality: "medium", CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("创建资产失败: %v", err)
+	}
+	if err := service.db.CreateProjectGraphNode(ctx, database.GraphNode{
+		ID: "intent-recheck-tool", ProjectID: "project-tools", Kind: "intent",
+		Title: "遗留 suspicious", Status: "done", AssetID: "asset-recheck-tool",
+		CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("创建意图失败: %v", err)
+	}
+	item, err := service.db.UpsertProjectTestResult(ctx, database.ProjectTestResult{
+		ProjectID: "project-tools", AssetID: "asset-recheck-tool",
+		Dimension: "遗留 suspicious 测试", Technique: "http",
+		Status: "suspicious", ExecutionState: database.ProjectExecutionDone,
+		OutcomeState: database.ProjectOutcomeSuspicious, IntentID: "intent-recheck-tool",
+		Evidence: "原证据", OriginConversationID: "conv-tools", CreatedAt: now, UpdatedAt: now,
+	})
+	if err != nil {
+		t.Fatalf("创建遗留测试失败: %v", err)
+	}
+	out, err := invokeProjectTool(t, service, ctx, "project_plan_hypotheses", map[string]interface{}{
+		"hypotheses_json": fmt.Sprintf(
+			`[{"asset_id":"asset-recheck-tool","dimension":"收敛写回：关闭遗留 suspicious（%s）","technique":"重复复核","rationale":"关闭资产","expected_evidence":"重复结果","priority":80}]`,
+			item.ID,
+		),
+	})
+	if err != nil || !strings.Contains(out, "已拦截") ||
+		!strings.Contains(out, "project_recheck_hypothesis") {
+		t.Fatalf("收敛写回型重复意图应被拦截: out=%q err=%v", out, err)
+	}
+	if _, err := invokeProjectTool(t, service, ctx, "project_recheck_hypothesis", map[string]interface{}{
+		"hypothesis_id": item.ID,
+		"reason":        "仅在原单元上做一次最小复核",
+	}); err != nil {
+		t.Fatalf("复用原 hypothesis 复核失败: %v", err)
+	}
+	reopened, err := service.db.GetProjectTestResultByID(ctx, "project-tools", item.ID)
+	if err != nil || reopened == nil || reopened.ExecutionState != database.ProjectExecutionOpen ||
+		reopened.StateReason != "仅在原单元上做一次最小复核" {
+		t.Fatalf("原 hypothesis 未复用重开: %+v err=%v", reopened, err)
+	}
+	workerCtx := execctx.WithSubagent(ctx, execctx.SubagentInfo{
+		ID: "worker-recheck", Kind: "worker", HypothesisID: item.ID,
+	})
+	if _, err := invokeProjectTool(t, service, workerCtx, "project_recheck_hypothesis", map[string]interface{}{
+		"hypothesis_id": item.ID,
+		"reason":        "Worker 尝试重开",
+	}); err == nil {
+		t.Fatal("Worker 不应有权重开 hypothesis")
 	}
 }
 
@@ -328,7 +885,38 @@ func TestProjectPlanHypothesesAllowsSourceAuditWithoutAsset(t *testing.T) {
 	}
 }
 
-func TestProjectPlanHypothesesRejectsUnscopedAuditWhenAssetsExist(t *testing.T) {
+func TestProjectPlanHypothesesAllowsAssetlessAuditInMixedProject(t *testing.T) {
+	service, ctx := openProjectToolService(t, true)
+	now := time.Now().UTC()
+	if err := service.db.CreateAsset(ctx, database.Asset{
+		ID: "asset-plan-existing", ProjectID: "project-tools", OwnerUserID: "user-1",
+		Name: "已有目标", Kind: "url", Value: "https://planned.example",
+		Status: "active", Criticality: "medium", CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("创建已有资产失败: %v", err)
+	}
+	if err := service.db.AddAttachment(ctx, database.Attachment{
+		ID:             "mixed-source-audit",
+		ConversationID: "conv-tools",
+		FileName:       "mixed-source.zip",
+		StoragePath:    "conv-tools/mixed-source.zip",
+		CreatedAt:      now,
+	}); err != nil {
+		t.Fatalf("创建源码附件失败: %v", err)
+	}
+	out, err := invokeProjectTool(t, service, ctx, "project_plan_hypotheses", map[string]interface{}{
+		"hypotheses_json": `[{"dimension":"混合项目源码审计","technique":"source-review","rationale":"项目有 Web 资产和源码附件","expected_evidence":"源码到 Sink 的证据链"}]`,
+	})
+	if err != nil || !strings.Contains(out, "写入 1 个") {
+		t.Fatalf("混合项目应允许附件级源码审计: out=%q err=%v", out, err)
+	}
+	items, err := service.db.ListProjectHypotheses(ctx, "project-tools", "untested", 10)
+	if err != nil || len(items) != 1 || items[0].AssetID != "" {
+		t.Fatalf("混合项目源码审计意图错误: %+v err=%v", items, err)
+	}
+}
+
+func TestProjectPlanHypothesesRejectsUnscopedAuditWithoutSourceInput(t *testing.T) {
 	service, ctx := openProjectToolService(t, true)
 	now := time.Now().UTC()
 	if err := service.db.CreateAsset(ctx, database.Asset{
@@ -341,11 +929,55 @@ func TestProjectPlanHypothesesRejectsUnscopedAuditWhenAssetsExist(t *testing.T) 
 	if _, err := invokeProjectTool(t, service, ctx, "project_plan_hypotheses", map[string]interface{}{
 		"hypotheses_json": `[{"dimension":"无归属审计","technique":"source-review"}]`,
 	}); err == nil || !strings.Contains(err.Error(), "asset_id 不能为空") {
-		t.Fatalf("已有资产时不应接受无归属假设: %v", err)
+		t.Fatalf("没有源码输入时不应接受无归属假设: %v", err)
 	}
 }
 
-func TestProjectFindingSeedsFollowUpHypotheses(t *testing.T) {
+func TestProjectPlanHypothesesAllowsExplicitSourceAndAppPaths(t *testing.T) {
+	cases := []struct {
+		name      string
+		execution missionExecution
+	}{
+		{
+			name: "source",
+			execution: missionExecution{
+				Plan: missionPlan{
+					Mode:        missionModeCodeAudit,
+					SourceRoots: []string{"/tmp/project-source"},
+				},
+				Phase: missionPhaseSourceAudit,
+			},
+		},
+		{
+			name: "app",
+			execution: missionExecution{
+				Plan: missionPlan{
+					Mode:         missionModeAppValidation,
+					AppArtifacts: []string{"/tmp/app.apk"},
+				},
+				Phase: missionPhaseAppStatic,
+			},
+		},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			service, ctx := openProjectToolService(t, true)
+			ctx = execctx.WithProjectID(ctx, "project-tools")
+			ctx = withMissionExecution(ctx, testCase.execution)
+			out, err := invokeProjectTool(t, service, ctx, "project_plan_hypotheses", map[string]interface{}{
+				"hypotheses_json": fmt.Sprintf(
+					`[{"dimension":"%s 显式路径审计","technique":"static","rationale":"Mission Plan 已提供显式路径","expected_evidence":"静态证据链"}]`,
+					testCase.name,
+				),
+			})
+			if err != nil || !strings.Contains(out, "写入 1 个") {
+				t.Fatalf("显式制品路径应允许无资产 Intent: out=%q err=%v", out, err)
+			}
+		})
+	}
+}
+
+func TestProjectFindingDoesNotSeedTemplateFollowUps(t *testing.T) {
 	service, ctx := openProjectToolService(t, true)
 	if _, err := invokeProjectTool(t, service, ctx, "project_report_finding", standardFindingArgs(map[string]interface{}{
 		"title":              "SQL 注入",
@@ -361,26 +993,22 @@ func TestProjectFindingSeedsFollowUpHypotheses(t *testing.T) {
 	}
 	items, err := service.db.ListProjectHypotheses(ctx, "project-tools", "untested", 20)
 	if err != nil {
-		t.Fatalf("读取后续假设失败: %v", err)
+		t.Fatalf("读取测试意图失败: %v", err)
 	}
-	if len(items) < 3 {
-		t.Fatalf("SQL 注入应生成多个后续假设: %+v", items)
-	}
-	foundParent := false
-	foundTechnique := false
 	for _, item := range items {
-		if item.ParentID != "" {
-			foundParent = true
-			if item.Required {
-				t.Fatalf("自动后续假设应为 optional: %+v", item)
-			}
-		}
-		if item.Technique == "time-based" || item.Technique == "stacked-query" {
-			foundTechnique = true
+		switch item.Dimension {
+		case "参数变体", "权限上下文", "编码绕过", "链式利用":
+			t.Fatalf("Finding 不应自动生成模板后续: %+v", item)
 		}
 	}
-	if !foundParent || !foundTechnique {
-		t.Fatalf("后续假设缺少父漏洞或技术变体: %+v", items)
+	nodes, err := service.db.ListProjectGraphNodes(ctx, "project-tools")
+	if err != nil {
+		t.Fatalf("读取攻击路径失败: %v", err)
+	}
+	for _, node := range nodes {
+		if node.Source == "finding-follow-up" {
+			t.Fatalf("Finding 不应自动生成图谱后续意图: %+v", node)
+		}
 	}
 }
 
@@ -412,40 +1040,6 @@ func TestMainAddGoalAndIntentCreateWorkerQueueEntries(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("Main 新增 Intent 未进入 Worker 队列: %+v", items)
-	}
-}
-
-func TestLowConfidenceObservedFindingDoesNotSeedFollowUps(t *testing.T) {
-	service, ctx := openProjectToolService(t, true)
-	service.seedFollowUpHypotheses(ctx, "project-tools", database.Vulnerability{
-		ID:                "finding-low-noise",
-		ProjectID:         "project-tools",
-		AssetID:           "asset-low-noise",
-		Title:             "普通观察项",
-		VulnerabilityType: "business-logic",
-		Severity:          "medium",
-		Status:            "open",
-		VerificationState: "observed",
-		Confidence:        60,
-	})
-	items, err := service.db.ListProjectHypotheses(ctx, "project-tools", "untested", 20)
-	if err != nil {
-		t.Fatalf("读取后续假设失败: %v", err)
-	}
-	if len(items) != 0 {
-		t.Fatalf("低置信普通 finding 不应自动生成后续假设: %+v", items)
-	}
-}
-
-func TestTerminalHighSeverityFindingDoesNotSeedFollowUps(t *testing.T) {
-	for _, status := range []string{"fixed", "false_positive", "ignored", "closed", "dismissed", "resolved"} {
-		if shouldGenerateFollowUps(database.Vulnerability{
-			Status:            status,
-			VerificationState: "verified",
-			Severity:          "critical",
-		}) {
-			t.Fatalf("终止状态 %s 不应生成后续方向", status)
-		}
 	}
 }
 
@@ -674,7 +1268,9 @@ func TestRepeatedAssetAccessFailuresBlockAllAssetIntents(t *testing.T) {
 		"state_reason":  "连接目标持续超时",
 		"result":        "入口 B 连续连接超时",
 	})
-	if err != nil || !strings.Contains(out, "已阻断该资产 3 个未完成意图") {
+	if err != nil ||
+		!strings.Contains(out, "已阻断该资产") ||
+		!strings.Contains(out, "已停止该资产全部待办意图") {
 		t.Fatalf("第二次阻断未触发资产熔断: %q err=%v", out, err)
 	}
 	if !runningWorkerCancelled {

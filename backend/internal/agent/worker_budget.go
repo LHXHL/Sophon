@@ -22,6 +22,7 @@ type workerBudgetKey struct{}
 type workerBudgetState struct {
 	mu             sync.Mutex
 	maxCalls       int
+	maxDurationSec int
 	calls          int
 	maxCPUSeconds  float64
 	usedCPUSeconds float64
@@ -154,7 +155,8 @@ func workerNoProgressToolResult(name string, result string) bool {
 	case "project_plan_hypotheses":
 		return strings.Contains(result, "测试假设已规划：写入 0 个")
 	case "project_add_intent":
-		return strings.Contains(result, "活跃数量已达到上限")
+		return strings.Contains(result, "活跃数量已达到上限") ||
+			strings.Contains(result, "预算已耗尽")
 	case "project_list_hypotheses":
 		return strings.Contains(result, "当前项目没有待处理的测试假设。")
 	default:
@@ -210,12 +212,29 @@ func parseWorkerCPUUsage(result, token string) float64 {
 func withWorkerBudget(
 	ctx context.Context,
 	cfg config.Config,
-	_ context.CancelFunc,
+	cancel context.CancelFunc,
 ) context.Context {
+	return withWorkerBudgetLimits(ctx, cfg, cancel, 0, 0)
+}
+
+func withWorkerBudgetLimits(
+	ctx context.Context,
+	cfg config.Config,
+	_ context.CancelFunc,
+	maxCalls int,
+	maxDurationSeconds int,
+) context.Context {
+	if maxCalls <= 0 {
+		maxCalls = cfg.AgentSubagentMaxToolCalls
+	}
+	if maxDurationSeconds <= 0 {
+		maxDurationSeconds = cfg.AgentSubagentMaxDuration
+	}
 	state := &workerBudgetState{
-		maxCalls:      cfg.AgentSubagentMaxToolCalls,
-		maxCPUSeconds: float64(cfg.AgentSubagentMaxCPUSeconds),
-		budgetToken:   randomID(),
+		maxCalls:       maxCalls,
+		maxDurationSec: maxDurationSeconds,
+		maxCPUSeconds:  float64(cfg.AgentSubagentMaxCPUSeconds),
+		budgetToken:    randomID(),
 	}
 	return context.WithValue(ctx, workerBudgetKey{}, state)
 }
@@ -304,16 +323,26 @@ func renderWorkerBlockedResult(toolName, detail, marker string) string {
 	)
 }
 
-func (s *Service) workerBudgetGuidance() string {
+func (s *Service) workerBudgetGuidance(ctx ...context.Context) string {
 	cfg := s.configSnapshot()
 	calls := cfg.AgentSubagentMaxToolCalls
-	callsText := "不限"
-	if calls > 0 {
-		callsText = fmt.Sprintf("%d 次", calls)
-	}
 	duration := cfg.AgentSubagentMaxDuration
 	if duration <= 0 {
 		duration = 1800
+	}
+	if len(ctx) > 0 {
+		if state := workerBudgetFromContext(ctx[0]); state != nil {
+			if state.maxCalls > 0 {
+				calls = state.maxCalls
+			}
+			if state.maxDurationSec > 0 {
+				duration = state.maxDurationSec
+			}
+		}
+	}
+	callsText := "不限"
+	if calls > 0 {
+		callsText = fmt.Sprintf("%d 次", calls)
 	}
 	cpuSeconds := cfg.AgentSubagentMaxCPUSeconds
 	if cpuSeconds <= 0 {

@@ -285,7 +285,7 @@ func (db *DB) DashboardSummary(ctx context.Context, userID string) (*DashboardSu
 	summary := &DashboardSummary{}
 	if err := db.QueryRowContext(
 		ctx,
-		`SELECT COUNT(*) FROM conversations WHERE owner_user_id = ?`,
+		`SELECT COUNT(*) FROM conversations WHERE owner_user_id = ? AND kind <> 'asset_triage'`,
 		userID,
 	).Scan(&summary.Conversations); err != nil {
 		return nil, err

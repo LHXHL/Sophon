@@ -493,7 +493,9 @@ func (s *Service) coordinateMainAgentPlan(
 	plan missionPlan,
 	_ string,
 ) missionPlan {
-	if plan.Mode != missionModeAgent {
+	switch plan.Mode {
+	case missionModeAgent, missionModeCodeAudit, missionModeCodeValidate, missionModeAppValidation:
+	default:
 		return plan
 	}
 	coordinatedRuntime := false
@@ -501,6 +503,7 @@ func (s *Service) coordinateMainAgentPlan(
 		if handle := s.orchestrationFor(conversationID); handle != nil {
 			status, _ := handle.snapshot()["status"].(string)
 			coordinatedRuntime = status == database.AgentOrchestrationRunning ||
+				status == database.AgentOrchestrationWaitingModel ||
 				status == database.AgentOrchestrationPaused
 		}
 		if !coordinatedRuntime && s.db != nil {
@@ -509,6 +512,7 @@ func (s *Service) coordinateMainAgentPlan(
 					if record.ConversationID == conversationID &&
 						record.ProjectID == projectID &&
 						(record.Status == database.AgentOrchestrationRunning ||
+							record.Status == database.AgentOrchestrationWaitingModel ||
 							record.Status == database.AgentOrchestrationPaused) {
 						coordinatedRuntime = true
 						break
@@ -526,11 +530,19 @@ func (s *Service) coordinateMainAgentPlan(
 			}
 		}
 	}
-	if len(normalizeMissionTargets(plan.PentestTargets)) == 0 && !coordinatedRuntime {
+	hasNetworkTargets := len(normalizeMissionTargets(plan.PentestTargets)) > 0
+	hasArtifactInputs := s != nil &&
+		s.configSnapshot().MultiProfileEnabled &&
+		(len(normalizeUniqueStrings(plan.SourceRoots)) > 0 ||
+			len(normalizeUniqueStrings(plan.AppArtifacts)) > 0)
+	if !hasNetworkTargets && !hasArtifactInputs && !coordinatedRuntime {
 		return plan
 	}
 	plan.Coordinated = true
 	reason := "目标任务预测比较复杂时启用 Planner/Worker 协调"
+	if hasArtifactInputs && !hasNetworkTargets {
+		reason = "源码或二进制制品任务启用 Planner/Worker 协调"
+	}
 	if strings.TrimSpace(plan.Reason) == "" {
 		plan.Reason = reason
 	} else {
@@ -1079,22 +1091,23 @@ func projectHasStandingAuthorization(project database.Project) bool {
 
 func normalizeProjectWriteTools(values []string) []string {
 	supported := map[string]bool{
-		"project_retest_finding":      true,
-		"project_verify_finding":      true,
-		"project_report_finding":      true,
-		"project_update_finding":      true,
-		"project_record_fact":         true,
-		"project_record_audit":        true,
-		"project_link_entities":       true,
-		"project_upsert_entity":       true,
-		"project_add_intent":          true,
-		"project_update_intent":       true,
-		"project_sync_graph":          true,
-		"project_plan_hypotheses":     true,
-		"project_start_hypothesis":    true,
-		"project_complete_hypothesis": true,
-		"project_record_test":         true,
-		"project_insert_assets":       true,
+		"project_retest_finding":       true,
+		"project_verify_finding":       true,
+		"project_report_finding":       true,
+		"project_update_finding":       true,
+		"project_record_fact":          true,
+		"project_record_audit":         true,
+		"project_link_entities":        true,
+		"project_upsert_entity":        true,
+		"project_add_intent":           true,
+		"project_update_intent":        true,
+		"project_sync_graph":           true,
+		"project_plan_hypotheses":      true,
+		"project_start_hypothesis":     true,
+		"project_complete_hypothesis":  true,
+		"project_record_test":          true,
+		"project_insert_assets":        true,
+		"project_record_http_profiles": true,
 	}
 	items := make([]string, 0, len(values))
 	seen := map[string]bool{}
@@ -2143,6 +2156,7 @@ func localAnalysisToolAllowed(name string) bool {
 		"project_next_targets", "project_next_assets", "project_asset_closeout",
 		"project_plan_hypotheses", "project_list_hypotheses",
 		"project_start_hypothesis", "project_complete_hypothesis", "project_record_test",
+		"project_record_http_profiles",
 		"project_add_intent", "project_update_intent", "project_update_goal",
 		"project_add_goal", "project_add_hint",
 		"project_memory_graph", "project_query_memory", "project_graph_overview",
@@ -2169,18 +2183,7 @@ func mainCodeAuditCoordinatorToolAllowed(name string) bool {
 }
 
 func coordinatedMainToolAllowed(name string) bool {
-	name = strings.ToLower(strings.TrimSpace(name))
-	switch name {
-	case searchProjectHistoryToolName, discoverProjectSourcesToolName,
-		"read_artifact", orchestratorControlToolName:
-		return true
-	}
-	switch name {
-	case "project_add_intent", "project_update_intent", "project_update_goal",
-		"project_add_goal", "project_add_hint", "project_record_fact":
-		return true
-	}
-	return coordinatedProjectReadToolAllowed(name)
+	return !isLocalExecutionToolName(name)
 }
 
 func plannerRoleToolAllowed(name string) bool {
@@ -2190,7 +2193,8 @@ func plannerRoleToolAllowed(name string) bool {
 	}
 	switch name {
 	case "project_plan_hypotheses", "project_plan_frontier", "read_artifact",
-		"project_prove_goal",
+		readSkillToolName, intelSearchToolName, internetSearchToolName,
+		"project_prove_goal", "project_insert_assets",
 		searchProjectHistoryToolName, discoverProjectSourcesToolName,
 		orchestratorControlToolName:
 		return true
@@ -2208,7 +2212,7 @@ func workerRoleToolAllowed(name string) bool {
 		"project_record_fact", "project_record_audit", "project_report_finding",
 		"project_update_finding", "project_verify_finding", "project_record_test",
 		"project_retest_finding", "project_record_link", "project_upsert_entity",
-		"project_link_entities", "project_insert_assets":
+		"project_link_entities", "project_insert_assets", "project_record_http_profiles":
 		return true
 	}
 	return coordinatedProjectReadToolAllowed(name)
@@ -2329,7 +2333,7 @@ func (s *Service) activeToolsForMission(
 			continue
 		}
 		info, err := item.Info(ctx)
-		if err != nil || info == nil || !coordinatedMainToolAllowed(info.Name) {
+		if err != nil || info == nil || s.isLocalExecutionTool(info.Name) {
 			continue
 		}
 		filtered = append(filtered, item)
@@ -2368,12 +2372,11 @@ func (s *Service) missionToolDecision(
 		if isSubAgentEntryToolName(plainName) {
 			return false, "当前为主 Agent Fast 模式，禁止调用 Planner/Worker"
 		}
-		if plainName == orchestratorControlToolName &&
-			!fastModeOrchestratorActionAllowed(modeStringArg(args, "action")) {
-			return false, "主 Agent Fast 模式只允许查看或停止历史 Worker，不能启动、恢复或纠偏编排"
+		if plainName == orchestratorControlToolName {
+			return false, "当前为主 Agent Fast 模式，不提供 Planner/Worker 编排控制"
 		}
-	} else if !isSubagent && runMode == agentModeDeep && !coordinatedMainToolAllowed(plainName) {
-		return false, "当前为主 Agent 协调模式，禁止直接执行工具；请交给 Planner/Worker"
+	} else if !isSubagent && runMode == agentModeDeep && s.isLocalExecutionTool(plainName) {
+		return false, "当前为主 Agent 协调模式，禁止本地执行能力；请交给 Planner/Worker"
 	}
 	if s.isLocalExecutionTool(plainName) {
 		if blocked, reason := s.localExecutionBlockedByZhizi(ctx); blocked {

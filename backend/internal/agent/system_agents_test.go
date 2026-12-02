@@ -523,28 +523,44 @@ func TestPlannerAndWorkerPreferPreloadedContext(t *testing.T) {
 	}
 }
 
-func TestPlannerAndWorkerUseDivergentThinkingWithoutFixedWorkflow(t *testing.T) {
+func TestAgentPromptsDoNotContainGlobalDivergenceSections(t *testing.T) {
 	for name, prompt := range map[string]string{
 		"planner": deepPathPlannerAgentPrompt,
 		"worker":  deepPathWorkerAgentPrompt,
 	} {
-		for _, phrase := range []string{"扩散与变换思维", "无论当前是否已经取得成果", "本质不同"} {
-			if !strings.Contains(prompt, phrase) {
-				t.Fatalf("%s Prompt 缺少扩散思维准则 %q", name, phrase)
-			}
-		}
-		if strings.Contains(prompt, "成果自查") || strings.Contains(prompt, "必须回答三个问题") {
-			t.Fatalf("%s Prompt 不应把扩散思维写成固定检查流程", name)
+		if strings.Contains(prompt, "扩散与变换思维") {
+			t.Fatalf("%s Prompt 不应包含扩散与变换思维", name)
 		}
 	}
-	for _, phrase := range []string{"普遍性", "深入性", "扩散之后必须负责收敛"} {
-		if !strings.Contains(deepPathPlannerAgentPrompt, phrase) {
-			t.Fatalf("Planner Prompt 缺少全局扩散要求 %q", phrase)
-		}
+	if !strings.Contains(deepPathPlannerAgentPrompt, "硬底线：") ||
+		!strings.Contains(deepPathPlannerAgentPrompt, "由当前任务的运行时预算注入") {
+		t.Fatal("Planner 预算限制应位于硬底线")
 	}
-	for _, phrase := range []string{"取得成果时", "没有成果或受阻时", "不自行扩大任务范围"} {
+	if strings.Contains(deepPathPlannerAgentPrompt, "当前资产单轮预算为 120 分钟") {
+		t.Fatal("Planner 不应写死 Web 预算")
+	}
+	for _, phrase := range []string{
+		"只执行当前 hypothesis_id 对应的这一条意图",
+		"初次受阻不代表已经探透",
+		"不自主扩大任务范围",
+	} {
 		if !strings.Contains(deepPathWorkerAgentPrompt, phrase) {
-			t.Fatalf("Worker Prompt 缺少局部扩散边界 %q", phrase)
+			t.Fatalf("Worker Prompt 缺少意图边界 %q", phrase)
+		}
+	}
+}
+
+func TestPlannerOwnsFindingFollowUpDecision(t *testing.T) {
+	for _, phrase := range []string{
+		"收到 Finding Trigger 后",
+		"系统不会为你预生成默认后续任务",
+		"应停止派生",
+		"空值、单值、批量和有限枚举分别计算",
+		"预算耗尽表示暂停和恢复",
+		"新增假设前，必须确认当前资产的完整态势",
+	} {
+		if !strings.Contains(deepPathPlannerAgentPrompt, phrase) {
+			t.Fatalf("Planner Prompt 缺少 Finding 后续判断规则 %q", phrase)
 		}
 	}
 }

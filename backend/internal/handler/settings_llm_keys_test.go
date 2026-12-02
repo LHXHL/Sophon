@@ -270,6 +270,48 @@ func TestLLMKeyProbeCooldownIsPerUser(t *testing.T) {
 	}
 }
 
+type recordingSettingsAgent struct {
+	confirmedKeys []string
+}
+
+func (a *recordingSettingsAgent) Reload(config.Config) error {
+	return nil
+}
+
+func (a *recordingSettingsAgent) ConfirmLLMKeyHealthy(key string) {
+	a.confirmedKeys = append(a.confirmedKeys, key)
+}
+
+func TestHealthyLLMKeyProbeUpdatesAgentRuntime(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		writer.Header().Set("Content-Type", "application/json")
+		_, _ = writer.Write([]byte(`{"ok":true}`))
+	}))
+	defer server.Close()
+
+	agentService := &recordingSettingsAgent{}
+	handler := NewSettingsHandler(config.Config{
+		LLMProvider:            "openai_compatible",
+		LLMBaseURL:             server.URL,
+		LLMModel:               "test-model",
+		LLMAPIKeys:             []string{"healthy-key"},
+		LLMAllowPrivateNetwork: true,
+	}, nil, nil, nil, nil)
+	handler.agent = agentService
+
+	response := performKeyRequest(t, http.MethodPost, "/settings/llm/keys/test", nil,
+		func(router *gin.Engine) {
+			router.POST("/settings/llm/keys/test", handler.TestLLMKeys)
+		})
+	if response.Code != http.StatusOK {
+		t.Fatalf("检测健康 Key 失败: %d %s", response.Code, response.Body.String())
+	}
+	if len(agentService.confirmedKeys) != 1 ||
+		agentService.confirmedKeys[0] != "healthy-key" {
+		t.Fatalf("健康 Key 未同步给 Agent 运行态: %+v", agentService.confirmedKeys)
+	}
+}
+
 func performKeyRequest(
 	t *testing.T,
 	method string,

@@ -35,11 +35,13 @@ agent:
   max_turn_tokens: 50000000 # 单轮累计 token 上限；0=不限，最高可配置 100000000
   max_tool_calls: 0 # 单轮工具调用上限；0=不限
   max_hypotheses: 200 # 项目活跃测试假设上限；0=不限
-  subagent_max_concurrency: 2 # Planner/Worker 子 Agent 最大并发数
+  subagent_max_concurrency: 3 # 并发 Worker/子 Agent 数量上限
   subagent_max_tool_calls: 80 # 单个 Planner/Worker 最大工具调用次数
   subagent_max_duration_seconds: 1800 # 单个 Planner/Worker 最长实际耗时
   subagent_max_cpu_seconds: 900 # 单次受限进程组允许累计消耗的 CPU 秒数
   subagent_max_processes: 8 # 单次受限进程组允许的最大进程数
+  multi_profile_enabled: false # 启用 Work Profile；关闭时保持现有 Web/源码行为
+  artifact_ingest_enabled: false # 启用源码/二进制统一接入；关闭时不自动登记上传附件
   llm:
     base_url: https://api.deepseek.com/v1
     api_key: "" # 兼容旧版单 Key 配置；配置 api_keys 后忽略此项
@@ -130,6 +132,10 @@ storage:
       enabled: true
       retention_days: 90
       path: chat_uploads
+    asset_screenshots: # 资产管理页面使用的网站截图
+      enabled: true
+      retention_days: 30
+      path: data/asset_screenshots
 
 # 运行事件流：只写元数据（工具名、策略判定、耗时、成败），不写提示词与工具参数
 observability:

@@ -212,6 +212,13 @@ func (h *SettingsHandler) TestLLMKeys(c *gin.Context) {
 		}()
 	}
 	wait.Wait()
+	if h.agent != nil {
+		for index, result := range results {
+			if result.Status == llmKeyStatusHealthy {
+				h.agent.ConfirmLLMKeyHealthy(keys[index])
+			}
+		}
+	}
 	c.JSON(http.StatusOK, gin.H{"items": results})
 }
 

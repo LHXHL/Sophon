@@ -2,7 +2,6 @@ package agent
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net"
 	"strconv"
@@ -405,61 +404,38 @@ func (s *Service) ImportIntelAssets(
 	results []intel.Result,
 ) (IntelAssetImportSummary, error) {
 	summary := IntelAssetImportSummary{}
-	existing, err := s.db.ListProjectAssets(ctx, projectID, userID)
-	if err != nil {
-		return summary, err
-	}
-	seen := make(map[string]bool, len(existing))
-	for _, asset := range existing {
-		seen[assetKey(asset.Kind, asset.Value)] = true
-	}
-	now := time.Now().UTC()
-	var failures []string
+	inputs := make([]AssetIntakeInput, 0, len(results))
 	for _, result := range results {
 		kind, value, err := intelAssetTarget(result)
 		if err != nil {
 			summary.Skipped++
 			continue
 		}
-		key := assetKey(kind, value)
-		if seen[key] {
-			summary.Existing++
-			continue
-		}
-		name := intelAssetName(result, value)
-		item := database.Asset{
-			ID:          randomID(),
-			ProjectID:   projectID,
-			OwnerUserID: userID,
-			Name:        name,
+		inputs = append(inputs, AssetIntakeInput{
+			Name:        intelAssetName(result, value),
 			Kind:        kind,
 			Value:       value,
 			Status:      "unknown",
-			Source:      intelAssetSource(result),
 			Criticality: "info",
 			RiskScore:   0,
-			CreatedAt:   now,
-			UpdatedAt:   now,
-		}
-		if err := s.db.CreateAsset(ctx, item); err != nil {
-			if errors.Is(err, database.ErrAssetDuplicate) {
-				summary.Existing++
-				seen[key] = true
-				continue
-			}
-			summary.Failed++
-			failures = append(failures, value)
-			continue
-		}
-		seen[key] = true
-		summary.Created++
-		summary.AssetIDs = append(summary.AssetIDs, item.ID)
+			Source:      intelAssetSource(result),
+		})
 	}
-	if summary.Created > 0 {
-		s.syncProjectGraph(ctx, projectID, userID)
+	if len(inputs) > 0 {
+		result, err := s.IngestProjectAssets(ctx, userID, projectID, inputs)
+		if err != nil {
+			return summary, err
+		}
+		summary.Created = result.Created
+		summary.Existing = result.Duplicate
+		summary.Skipped += result.Invalid
+		summary.Failed = result.Failed
+		for _, item := range result.Assets {
+			summary.AssetIDs = append(summary.AssetIDs, item.ID)
+		}
 	}
-	if len(failures) > 0 {
-		return summary, fmt.Errorf("%d 个资产写入失败", len(failures))
+	if summary.Failed > 0 {
+		return summary, fmt.Errorf("%d 个资产写入失败", summary.Failed)
 	}
 	return summary, nil
 }

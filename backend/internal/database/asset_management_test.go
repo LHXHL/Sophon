@@ -123,6 +123,62 @@ func TestAssetSourceDefaultsAndCannotBeChangedByAssetUpdate(t *testing.T) {
 	}
 }
 
+func TestUpdateAssetInvalidatesStaleHTTPProfile(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "asset-update-http-profile.db"))
+	if err != nil {
+		t.Fatalf("打开数据库失败: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	ctx := context.Background()
+	now := time.Now().UTC()
+	if err := db.CreateProject(ctx, Project{
+		ID: "project-update-profile", OwnerUserID: "user-1", Name: "画像失效",
+		Scope: "example.com", Status: "active", CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("创建项目失败: %v", err)
+	}
+	asset := Asset{
+		ID: "asset-update-profile", ProjectID: "project-update-profile", OwnerUserID: "user-1",
+		Name: "旧入口", Kind: "url", Value: "https://example.com/old",
+		Status: "active", Source: AssetSourceManual, Criticality: "medium",
+		CreatedAt: now, UpdatedAt: now,
+	}
+	if err := db.CreateAsset(ctx, asset); err != nil {
+		t.Fatalf("创建资产失败: %v", err)
+	}
+	if _, err := db.UpsertAssetHTTPProfile(ctx, AssetHTTPProfile{
+		ProjectID: asset.ProjectID, AssetID: asset.ID, OwnerUserID: asset.OwnerUserID,
+		InputURL: asset.Value, FinalURL: asset.Value, StatusCode: 200,
+		Title: "旧标题", BodyLength: 128, BodyHash: "old-body", Server: "nginx",
+		ProbeState: AssetHTTPProbeReady, ProbedAt: now,
+	}); err != nil {
+		t.Fatalf("写入 HTTP 画像失败: %v", err)
+	}
+	asset.Name = "新入口"
+	asset.Value = "https://example.com/new"
+	asset.UpdatedAt = now.Add(time.Minute)
+	if err := db.UpdateAsset(ctx, asset); err != nil {
+		t.Fatalf("更新资产失败: %v", err)
+	}
+	profile, err := db.GetAssetHTTPProfile(ctx, asset.ProjectID, asset.ID)
+	if err != nil {
+		t.Fatalf("读取 HTTP 画像失败: %v", err)
+	}
+	if profile.ProbeState != AssetHTTPProbePending || profile.Title != "" ||
+		profile.StatusCode != 0 || profile.BodyHash != "" {
+		t.Fatalf("资产变更后旧画像未失效: %+v", profile)
+	}
+	pending, err := db.ListAssetsNeedingHTTPTriage(
+		ctx,
+		asset.ProjectID,
+		asset.OwnerUserID,
+		10,
+	)
+	if err != nil || len(pending) != 1 || pending[0].ID != asset.ID {
+		t.Fatalf("失效资产未重新进入 Triage: %+v err=%v", pending, err)
+	}
+}
+
 func TestOpenMigratesLegacyAssetsToUnknownSource(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "legacy-asset-source.db")
 	legacy, err := sql.Open("sqlite3", path)
@@ -298,6 +354,23 @@ func TestDeleteAssetRemovesOwnedDataAndDoesNotRecreate(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("创建关联测试失败: %v", err)
 	}
+	if _, err := db.UpsertAssetHTTPProfile(ctx, AssetHTTPProfile{
+		ProjectID:    asset.ProjectID,
+		AssetID:      asset.ID,
+		OwnerUserID:  asset.OwnerUserID,
+		InputURL:     asset.Value,
+		FinalURL:     asset.Value,
+		StatusCode:   200,
+		Title:        "删除测试页面",
+		BodyLength:   128,
+		BodyHash:     "delete-http-profile",
+		EvidenceRefs: []string{"tool:asset-delete-profile"},
+		ProbeState:   "triage_ready",
+		CreatedAt:    now,
+		UpdatedAt:    now,
+	}); err != nil {
+		t.Fatalf("创建 HTTP Profile 失败: %v", err)
+	}
 	if err := db.SyncProjectAssetWork(ctx, asset.ProjectID, asset.OwnerUserID); err != nil {
 		t.Fatalf("同步资产工作项失败: %v", err)
 	}
@@ -307,7 +380,7 @@ func TestDeleteAssetRemovesOwnedDataAndDoesNotRecreate(t *testing.T) {
 		t.Fatalf("读取删除影响失败: %v", err)
 	}
 	if impact.Intents != 1 || impact.Facts != 1 || impact.Findings != 1 ||
-		impact.Tests != 1 || impact.MemoryEntities != 1 {
+		impact.Tests != 1 || impact.MemoryEntities != 1 || impact.HTTPProfiles != 1 {
 		t.Fatalf("删除影响统计不准确: %+v", impact)
 	}
 	deleted, err := db.DeleteAsset(ctx, asset.ID, asset.OwnerUserID)
@@ -372,6 +445,18 @@ func TestDeleteAssetRemovesOwnedDataAndDoesNotRecreate(t *testing.T) {
 	if memoryEntities != 0 {
 		t.Fatalf("删除资产后记忆实体应删除")
 	}
+	var httpProfiles int
+	if err := db.QueryRowContext(
+		ctx,
+		`SELECT COUNT(*) FROM asset_http_profiles WHERE project_id = ? AND asset_id = ?`,
+		asset.ProjectID,
+		asset.ID,
+	).Scan(&httpProfiles); err != nil {
+		t.Fatalf("统计 HTTP Profile 失败: %v", err)
+	}
+	if httpProfiles != 0 {
+		t.Fatalf("删除资产后 HTTP Profile 应删除")
+	}
 	var auditDetail string
 	if err := db.QueryRowContext(
 		ctx,
@@ -380,7 +465,9 @@ func TestDeleteAssetRemovesOwnedDataAndDoesNotRecreate(t *testing.T) {
 	).Scan(&auditDetail); err != nil {
 		t.Fatalf("读取删除审计失败: %v", err)
 	}
-	if !strings.Contains(auditDetail, "intents=1") || !strings.Contains(auditDetail, "facts=1") {
+	if !strings.Contains(auditDetail, "intents=1") ||
+		!strings.Contains(auditDetail, "facts=1") ||
+		!strings.Contains(auditDetail, "http_profiles=1") {
 		t.Fatalf("删除审计统计缺失: %q", auditDetail)
 	}
 	testResults, err := db.ListProjectTestResultsByAsset(ctx, asset.ProjectID, asset.ID, 10)
@@ -672,6 +759,18 @@ func TestListAssetsFiltered(t *testing.T) {
 			t.Fatalf("创建资产失败: %v", err)
 		}
 	}
+	if _, err := db.UpsertAssetHTTPProfile(ctx, AssetHTTPProfile{
+		ProjectID:   "filter-project-a",
+		AssetID:     "filter-a-url",
+		OwnerUserID: "user-1",
+		FinalURL:    "https://example.com",
+		StatusCode:  200,
+		Title:       "Example Login",
+		BodyLength:  32768,
+		ProbeState:  "triage_ready",
+	}); err != nil {
+		t.Fatalf("写入 HTTP Profile 失败: %v", err)
+	}
 
 	items, total, err := db.ListAssetsFiltered(ctx, AssetFilter{
 		OwnerUserID: "user-1",
@@ -686,6 +785,11 @@ func TestListAssetsFiltered(t *testing.T) {
 	}
 	if total != 1 || len(items) != 1 || items[0].ID != "filter-a-url" {
 		t.Fatalf("资产筛选结果错误: total=%d items=%+v", total, items)
+	}
+	item := items[0]
+	if item.HTTPStatusCode != 200 || !strings.EqualFold(item.HTTPTitle, "Example Login") ||
+		item.HTTPBodyLength != 32768 || item.HTTPProbeState != "triage_ready" {
+		t.Fatalf("资产列表未关联 HTTP Profile: %+v", item)
 	}
 }
 

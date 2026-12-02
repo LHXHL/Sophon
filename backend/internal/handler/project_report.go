@@ -58,6 +58,7 @@ type projectReportManifest struct {
 	Vulnerabilities     int       `json:"vulnerabilities"`
 	MarkdownFile        string    `json:"markdownFile"`
 	PDFFile             string    `json:"pdfFile"`
+	WordFile            string    `json:"wordFile"`
 	AssetsFile          string    `json:"assetsFile"`
 	VulnerabilitiesFile string    `json:"vulnerabilitiesFile"`
 	Classification      string    `json:"classification"`
@@ -195,6 +196,15 @@ func (h *ProjectHandler) writeProjectReportExport(
 		}
 		setProjectExportHeaders(c, base+".pdf", "report.pdf")
 		c.Data(http.StatusOK, reportPDFContentType, data)
+		return nil
+	case "docx", "word":
+		docxMarkdown := h.inlineVulnerabilityReportImages(c.Request.Context(), c, markdown)
+		data, err := buildProjectReportDocx(project, findings, docxMarkdown, generatedAt)
+		if err != nil {
+			return fmt.Errorf("生成 Word 报告失败: %w", err)
+		}
+		setProjectExportHeaders(c, base+".docx", "report.docx")
+		c.Data(http.StatusOK, docxContentType, data)
 		return nil
 	case "package", "zip":
 		pdfMarkdown := h.inlineVulnerabilityReportImages(c.Request.Context(), c, markdown)
@@ -520,6 +530,10 @@ func buildProjectReportPackage(
 	if err != nil {
 		return nil, err
 	}
+	docx, err := buildProjectReportDocx(project, findings, pdfMarkdown, generatedAt)
+	if err != nil {
+		return nil, err
+	}
 	base := sanitizeProjectExportName(project.Name) + "-风险评估报告"
 	manifest, err := json.MarshalIndent(projectReportManifest{
 		ProjectID:           project.ID,
@@ -529,10 +543,11 @@ func buildProjectReportPackage(
 		Vulnerabilities:     len(findings),
 		MarkdownFile:        base + ".md",
 		PDFFile:             base + ".pdf",
+		WordFile:            base + ".docx",
 		AssetsFile:          "assets.csv",
 		VulnerabilitiesFile: "vulnerabilities.csv",
 		Classification:      "内部",
-		Renderer:            "chromium",
+		Renderer:            "chromium+native-docx",
 	}, "", "  ")
 	if err != nil {
 		return nil, err
@@ -542,6 +557,7 @@ func buildProjectReportPackage(
 	for name, data := range map[string][]byte{
 		base + ".md":          []byte(markdown),
 		base + ".pdf":         pdf,
+		base + ".docx":        docx,
 		"assets.csv":          assetsCSV,
 		"vulnerabilities.csv": vulnerabilitiesCSV,
 		"manifest.json":       manifest,
@@ -833,13 +849,16 @@ body { margin: 0; color: #202027; background: #ffffff; font-family: "Droid Sans 
 .authorization { padding: 4mm 5mm; border: 1px solid #e8c796; border-left: 3px solid #f0a43a; background: #fffaf1; color: #5f4528; }
 .authorization strong { display: block; margin-bottom: 4px; color: #a35a16; font-size: 9pt; }
 .authorization p { margin: 0; font-size: 8.5pt; line-height: 1.65; text-align: left; }
-.cover-footer { display: flex; justify-content: space-between; gap: 12px; margin: 4mm 0 0; padding: 4mm 0 0; border-top: 1px solid #d9e0e7; color: #7b8794; font-family: "DejaVu Sans Mono", monospace; font-size: 7pt; letter-spacing: 0.1em; }
 .report-body > h1:first-child { display: none; }
 .report-body h1 { margin: 0 0 18px; padding-bottom: 8px; border-bottom: 2px solid #03c3ec; color: #202027; font-size: 22pt; }
 .report-body h2 { margin: 27px 0 13px; padding: 10px 13px 9px 14px; border: 1px solid #34343d; border-left: 4px solid #03c3ec; background: #202027; color: #f1f4f7; font-size: 17.5pt; font-weight: 700; letter-spacing: 0.02em; page-break-before: auto; page-break-after: avoid; }
 .report-body h2[id="目录"] { page-break-before: always; }
 .report-body h2[id="4-漏洞详情"] { page-break-before: always; }
 .report-body h3 { margin: 22px 0 10px; padding: 8px 11px; border-left: 3px solid #f0a43a; background: #f2f5f8; color: #202027; font-size: 13.5pt; font-weight: 700; letter-spacing: 0.015em; page-break-after: avoid; }
+.report-body h3[id="1-2-优先处置"] { margin: 25px 0 12px; padding: 11px 14px; border: 1px solid #e9a49d; border-left: 6px solid #d92d20; background: #fff1f0; color: #9f1d16; font-size: 15pt; font-weight: 760; }
+.report-body h3[id="1-2-优先处置"] + ol { margin: 10px 0 17px; padding: 12px 16px 12px 34px; border: 1px solid #efd1ce; background: #fff8f7; }
+.report-body h3[id="1-2-优先处置"] + ol li { margin: 7px 0; color: #522a27; }
+.report-body h3[id^="4-"] { margin-top: 96px; }
 .report-body h4 { margin: 17px 0 7px; padding-bottom: 4px; border-bottom: 1px solid #e2e8ee; color: #344454; font-size: 11.5pt; font-weight: 700; page-break-after: avoid; }
 .report-body h2[id="目录"] + ul { display: grid; gap: 7px; margin: 15px 0 0; padding: 0; list-style: none; page-break-inside: avoid; }
 .report-body h2[id="目录"] + ul li { margin: 0; padding: 9px 12px; border: 1px solid #dfe5eb; border-left: 3px solid #55c7e8; background: #f7f9fb; }
@@ -851,7 +870,33 @@ table { width: 100%; margin: 10px 0 16px; border-collapse: collapse; page-break-
 thead { display: table-header-group; }
 th, td { padding: 8px 10px; border: 1px solid #d7dee6; vertical-align: top; overflow-wrap: anywhere; font-size: 9.4pt; line-height: 1.6; letter-spacing: 0.01em; }
 th { border-color: #34343d; background: #202027; color: #edf2f6; font-family: "DejaVu Sans Mono", monospace; font-size: 9pt; text-align: left; }
+.vulnerability-meta-table { table-layout: fixed; }
+.vulnerability-meta-table .vulnerability-meta-label { width: 34mm; }
+.vulnerability-meta-table th:first-child,
+.vulnerability-meta-table td:first-child { width: 34mm; white-space: nowrap; word-break: keep-all; }
+.vulnerability-meta-table th:last-child,
+.vulnerability-meta-table td:last-child { width: auto; }
+.vulnerability-list-table { table-layout: fixed; page-break-inside: auto; }
+.vulnerability-list-table .vulnerability-list-address { width: 62%; }
+.vulnerability-list-table .vulnerability-list-type { width: 21%; }
+.vulnerability-list-table .vulnerability-list-severity { width: 17%; }
+.vulnerability-list-table th:nth-child(2),
+.vulnerability-list-table td:nth-child(2),
+.vulnerability-list-table th:nth-child(3),
+.vulnerability-list-table td:nth-child(3) { white-space: nowrap; word-break: keep-all; }
+.vulnerability-list-table tbody td { padding: 12px 10px; line-height: 1.75; }
+.vulnerability-list-table tbody tr { page-break-inside: avoid; }
 tbody tr:nth-child(even) { background: #f7f9fb; }
+tbody tr.severity-row { --row-tone: #8592a3; --row-bg: #f4f6f8; }
+tbody tr.severity-row td { background: var(--row-bg); }
+tbody tr.severity-row td:first-child { border-left: 3px solid var(--row-tone); }
+tbody tr.severity-critical { --row-tone: #d92d20; --row-bg: #fff1f0; }
+tbody tr.severity-high { --row-tone: #e4660b; --row-bg: #fff4ed; }
+tbody tr.severity-medium { --row-tone: #d99a00; --row-bg: #fffaeb; }
+tbody tr.severity-low { --row-tone: #039bb5; --row-bg: #ecfdff; }
+tbody tr.severity-info { --row-tone: #667085; --row-bg: #f2f4f7; }
+tbody tr.severity-unknown { --row-tone: #98a2b3; --row-bg: #f7f8fa; }
+.report-severity { display: inline-block; min-width: 34px; padding: 2px 7px; border: 1px solid var(--row-tone); border-radius: 2px; background: #ffffff; color: var(--row-tone); font-size: 8.6pt; font-weight: 700; line-height: 1.35; text-align: center; }
 pre { margin: 11px 0; padding: 12px 14px; overflow-wrap: anywhere; white-space: pre-wrap; border: 1px solid #34343d; border-left: 4px solid #03c3ec; background: #202027; color: #e6edf3; font-family: "DejaVu Sans Mono", monospace; font-size: 8.2pt; line-height: 1.55; letter-spacing: 0; page-break-inside: avoid; }
 code { padding: 1px 3px; border-radius: 2px; color: #0b6378; background: #eef7fa; font-family: "DejaVu Sans Mono", monospace; font-size: 8.8pt; letter-spacing: 0; }
 pre code { padding: 0; color: inherit; background: transparent; }
@@ -908,7 +953,6 @@ hr { margin: 18px 0; border: 0; border-top: 1px solid #d7dee6; }
   </main>
   <div class="cover-bottom">
     <div class="authorization"><strong>授权与免责声明</strong><p>` + disclaimer + `</p></div>
-    <footer class="cover-footer"><span>INTERNAL USE ONLY</span><span>SOPHON / INTELLIGENT SECURITY ASSISTANT</span></footer>
   </div>
 </section>
 <main class="report-body">` + body + `</main>
@@ -1023,15 +1067,55 @@ func renderReportMarkdownHTML(markdown string) string {
 			flushParagraph()
 			flushList()
 			headers := markdownTableCells(trimmed)
-			out.WriteString("<table><thead><tr>")
+			severityColumn := reportSeverityTableColumn(headers)
+			vulnerabilityMetaTable := isVulnerabilityMetaTable(headers)
+			vulnerabilityListTable := isVulnerabilityListTable(headers)
+			out.WriteString("<table")
+			switch {
+			case vulnerabilityMetaTable:
+				out.WriteString(` class="vulnerability-meta-table"`)
+			case vulnerabilityListTable:
+				out.WriteString(` class="vulnerability-list-table"`)
+			}
+			out.WriteString(">")
+			switch {
+			case vulnerabilityMetaTable:
+				out.WriteString(`<colgroup><col class="vulnerability-meta-label"><col></colgroup>`)
+			case vulnerabilityListTable:
+				out.WriteString(
+					`<colgroup>` +
+						`<col class="vulnerability-list-address">` +
+						`<col class="vulnerability-list-type">` +
+						`<col class="vulnerability-list-severity">` +
+						`</colgroup>`,
+				)
+			}
+			out.WriteString("<thead><tr>")
 			for _, cell := range headers {
 				out.WriteString("<th>" + renderReportInline(cell) + "</th>")
 			}
 			out.WriteString("</tr></thead><tbody>\n")
 			index += 2
 			for ; index < len(lines) && strings.HasPrefix(strings.TrimSpace(lines[index]), "|"); index++ {
-				out.WriteString("<tr>")
-				for _, cell := range markdownTableCells(strings.TrimSpace(lines[index])) {
+				cells := markdownTableCells(strings.TrimSpace(lines[index]))
+				severity := ""
+				if severityColumn >= 0 && severityColumn < len(cells) {
+					severity = normalizeReportSeverityCell(cells[severityColumn])
+				}
+				rowClass := ""
+				if severity != "" {
+					rowClass = ` class="severity-row severity-` + severity + `"`
+				}
+				out.WriteString("<tr" + rowClass + ">")
+				for cellIndex, cell := range cells {
+					if cellIndex == severityColumn {
+						out.WriteString(
+							`<td><span class="report-severity">` +
+								htmlstd.EscapeString(docxSeverityLabel(severity)) +
+								`</span></td>`,
+						)
+						continue
+					}
 					out.WriteString("<td>" + renderReportInline(cell) + "</td>")
 				}
 				out.WriteString("</tr>\n")
@@ -1287,6 +1371,55 @@ func markdownTableCells(value string) []string {
 		cells = append(cells, strings.TrimSpace(part))
 	}
 	return cells
+}
+
+func reportSeverityTableColumn(headers []string) int {
+	for index, header := range headers {
+		switch strings.TrimSpace(strings.Trim(header, "*` ")) {
+		case "危害等级", "风险等级":
+			return index
+		}
+	}
+	return -1
+}
+
+func isVulnerabilityMetaTable(headers []string) bool {
+	if len(headers) != 2 {
+		return false
+	}
+	first := strings.TrimSpace(strings.Trim(headers[0], "*` "))
+	second := strings.TrimSpace(strings.Trim(headers[1], "*` "))
+	return first == "字段" && second == "内容"
+}
+
+func isVulnerabilityListTable(headers []string) bool {
+	if len(headers) != 3 {
+		return false
+	}
+	normalized := make([]string, 0, len(headers))
+	for _, header := range headers {
+		normalized = append(normalized, strings.TrimSpace(strings.Trim(header, "*` ")))
+	}
+	return normalized[0] == "漏洞地址" &&
+		normalized[1] == "漏洞类型" &&
+		normalized[2] == "危害等级"
+}
+
+func normalizeReportSeverityCell(value string) string {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "严重", "critical":
+		return "critical"
+	case "高危", "高风险", "high":
+		return "high"
+	case "中危", "中风险", "medium":
+		return "medium"
+	case "低危", "低风险", "low":
+		return "low"
+	case "信息", "info":
+		return "info"
+	default:
+		return "unknown"
+	}
 }
 
 func markdownParagraph(value, fallback string) string {

@@ -9,6 +9,135 @@ import (
 	"sophon/internal/database"
 )
 
+func TestAssetFocusBudgetBlocksByElapsedTime(t *testing.T) {
+	service, ctx := openProjectToolService(t, true)
+	now := time.Now().UTC()
+	if err := service.db.CreateAsset(ctx, database.Asset{
+		ID: "asset-focus-time", ProjectID: "project-tools", OwnerUserID: "user-1",
+		Name: "时间预算资产", Kind: "url", Value: "https://budget-time.example.com",
+		Status: "active", Source: database.AssetSourceManual, Criticality: "high",
+		CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("创建资产失败: %v", err)
+	}
+	if _, err := service.db.ClaimNextProjectAssetWork(
+		ctx, "project-tools", "user-1", "conv-tools", "run-budget-time", time.Minute,
+	); err != nil {
+		t.Fatalf("领取资产失败: %v", err)
+	}
+	if _, err := service.db.ExecContext(
+		ctx,
+		`UPDATE project_asset_work SET focus_started_at = ?
+		 WHERE project_id = ? AND asset_id = ?`,
+		now.Add(-assetFocusBudget-time.Minute).Unix(),
+		"project-tools",
+		"asset-focus-time",
+	); err != nil {
+		t.Fatalf("设置焦点时间失败: %v", err)
+	}
+	slots, limitMessage, err := service.activeGraphNodeCapacity(
+		ctx, "project-tools", "intent", "asset-focus-time",
+	)
+	if err != nil {
+		t.Fatalf("检查预算失败: %v", err)
+	}
+	if slots != 0 || !strings.Contains(limitMessage, "时间预算") {
+		t.Fatalf("时间预算耗尽后应拒绝新增意图: slots=%d message=%s", slots, limitMessage)
+	}
+}
+
+func TestAssetFocusBudgetBlocksAtThirtyHypotheses(t *testing.T) {
+	service, ctx := openProjectToolService(t, true)
+	now := time.Now().UTC()
+	if err := service.db.CreateAsset(ctx, database.Asset{
+		ID: "asset-focus-count", ProjectID: "project-tools", OwnerUserID: "user-1",
+		Name: "假设预算资产", Kind: "url", Value: "https://budget-count.example.com",
+		Status: "active", Source: database.AssetSourceManual, Criticality: "high",
+		CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("创建资产失败: %v", err)
+	}
+	if _, err := service.db.ClaimNextProjectAssetWork(
+		ctx, "project-tools", "user-1", "conv-tools", "run-budget-count", time.Minute,
+	); err != nil {
+		t.Fatalf("领取资产失败: %v", err)
+	}
+	for index := 0; index < maxAssetHypothesesPerFocus; index++ {
+		if _, err := service.db.UpsertProjectTestResult(ctx, database.ProjectTestResult{
+			ProjectID: "project-tools",
+			AssetID:   "asset-focus-count",
+			Dimension: fmt.Sprintf("预算假设 %02d", index),
+			Technique: "http",
+			Status:    "untested",
+			CreatedAt: now.Add(time.Duration(index) * time.Second),
+			UpdatedAt: now.Add(time.Duration(index) * time.Second),
+		}); err != nil {
+			t.Fatalf("创建预算假设失败: %v", err)
+		}
+	}
+	slots, limitMessage, err := service.activeGraphNodeCapacity(
+		ctx, "project-tools", "intent", "asset-focus-count",
+	)
+	if err != nil {
+		t.Fatalf("检查预算失败: %v", err)
+	}
+	if slots != 0 || !strings.Contains(limitMessage, "假设预算") {
+		t.Fatalf("假设预算耗尽后应拒绝新增意图: slots=%d message=%s", slots, limitMessage)
+	}
+}
+
+func TestSourceAuditHasNoTotalTimeOrHypothesisBudget(t *testing.T) {
+	service, ctx := openProjectToolService(t, true)
+	now := time.Now().UTC()
+	if err := service.db.CreateAsset(ctx, database.Asset{
+		ID: "asset-source-unbounded", ProjectID: "project-tools", OwnerUserID: "user-1",
+		Name: "源码预算资产", Kind: "source", Value: "/workspace/source",
+		Status: "active", Source: database.AssetSourceManual, Criticality: "high",
+		CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("创建源码资产失败: %v", err)
+	}
+	if _, err := service.db.ClaimNextProjectAssetWork(
+		ctx, "project-tools", "user-1", "conv-tools", "run-source-unbounded", time.Minute,
+	); err != nil {
+		t.Fatalf("领取源码资产失败: %v", err)
+	}
+	if _, err := service.db.ExecContext(
+		ctx,
+		`UPDATE project_asset_work SET focus_started_at = ?
+		 WHERE project_id = ? AND asset_id = ?`,
+		now.Add(-24*time.Hour).Unix(),
+		"project-tools",
+		"asset-source-unbounded",
+	); err != nil {
+		t.Fatalf("设置源码焦点时间失败: %v", err)
+	}
+	for index := 0; index < maxAssetHypothesesPerFocus+5; index++ {
+		if _, err := service.db.UpsertProjectTestResult(ctx, database.ProjectTestResult{
+			ProjectID: "project-tools",
+			AssetID:   "asset-source-unbounded",
+			Dimension: fmt.Sprintf("源码审计假设 %02d", index),
+			Technique: "dataflow",
+			Status:    "untested",
+			CreatedAt: now.Add(time.Duration(index) * time.Second),
+			UpdatedAt: now.Add(time.Duration(index) * time.Second),
+		}); err != nil {
+			t.Fatalf("创建源码假设失败: %v", err)
+		}
+	}
+	exhausted, reason, err := service.assetFocusBudgetStatus(
+		ctx,
+		"project-tools",
+		"asset-source-unbounded",
+	)
+	if err != nil {
+		t.Fatalf("检查源码预算失败: %v", err)
+	}
+	if exhausted {
+		t.Fatalf("源码审计不应受总时间或总假设限制: %s", reason)
+	}
+}
+
 func TestExplorationChainPersistsExplicitRelations(t *testing.T) {
 	service, ctx := openProjectToolService(t, true)
 	now := time.Now().UTC()
@@ -126,178 +255,8 @@ func TestExplorationChainPersistsExplicitRelations(t *testing.T) {
 	}
 }
 
-func TestFindingSpawnsFollowUpIntents(t *testing.T) {
-	service, ctx := openProjectToolService(t, true)
-	if _, err := invokeProjectTool(t, service, ctx, "project_add_intent", map[string]interface{}{
-		"title": "验证 SQL 注入",
-	}); err != nil {
-		t.Fatalf("写入意图失败: %v", err)
-	}
-	nodes, err := service.db.ListProjectGraphNodes(ctx, "project-tools")
-	if err != nil {
-		t.Fatalf("读取攻击路径失败: %v", err)
-	}
-	intentID := ""
-	for _, node := range nodes {
-		if node.Kind == "intent" {
-			intentID = node.ID
-			break
-		}
-	}
-	if intentID == "" {
-		t.Fatalf("未找到意图节点: %+v", nodes)
-	}
-	if _, err := invokeProjectTool(t, service, ctx, "project_report_finding", standardFindingArgs(map[string]interface{}{
-		"title":         "SQL 注入",
-		"severity":      "high",
-		"target":        "https://chain.example.com/item?id=1",
-		"poc":           "id=1 AND 1=1",
-		"evidence_refs": []string{completedToolRef(t, service, ctx, "sqlmap")},
-		"intent_id":     intentID,
-	})); err != nil {
-		t.Fatalf("上报漏洞失败: %v", err)
-	}
-	findings, _, err := service.db.ListVulnerabilitiesFiltered(ctx, database.VulnerabilityFilter{
-		OwnerUserID: "user-1",
-		ProjectID:   "project-tools",
-		Limit:       10,
-	})
-	if err != nil || len(findings) != 1 {
-		t.Fatalf("读取漏洞失败: %+v, err=%v", findings, err)
-	}
-	finding := findings[0]
-	if _, err := invokeProjectTool(t, service, ctx, "project_add_intent", map[string]interface{}{
-		"asset_id":          finding.AssetID,
-		"title":             "验证漏洞后续利用",
-		"source_finding_id": finding.ID,
-	}); err != nil {
-		t.Fatalf("从漏洞派生意图失败: %v", err)
-	}
-	nodes, err = service.db.ListProjectGraphNodes(ctx, "project-tools")
-	if err != nil {
-		t.Fatalf("重新读取攻击路径失败: %v", err)
-	}
-	findingNodeID := ""
-	derivedIntentID := ""
-	followUps := make(map[string]database.GraphNode)
-	for _, node := range nodes {
-		if node.Kind == "finding" && node.SourceRefID == finding.ID {
-			findingNodeID = node.ID
-		}
-		if node.Kind == "intent" && node.Title == "验证漏洞后续利用" {
-			derivedIntentID = node.ID
-		}
-		if node.Kind == "intent" && node.Source == "finding-follow-up" {
-			followUps[node.ID] = node
-		}
-	}
-	if findingNodeID == "" {
-		t.Fatalf("未找到漏洞节点: %+v", nodes)
-	}
-	if derivedIntentID == "" {
-		t.Fatalf("未找到从漏洞派生的意图节点: %+v", nodes)
-	}
-	if len(followUps) == 0 || len(followUps) > maxFollowUpPerFinding {
-		t.Fatalf("派生意图数量异常: %d", len(followUps))
-	}
-	edges, err := service.db.ListProjectGraphEdges(ctx, "project-tools")
-	if err != nil {
-		t.Fatalf("读取攻击路径连线失败: %v", err)
-	}
-	if !hasGraphEdge(edges, database.GraphEdge{SrcID: intentID, DstID: findingNodeID, Rel: "yields"}) {
-		t.Fatalf("缺少 intent->finding yields 边: %+v", edges)
-	}
-	if !hasGraphEdge(edges, database.GraphEdge{
-		SrcID: findingNodeID,
-		DstID: derivedIntentID,
-		Rel:   "derived_from",
-	}) {
-		t.Fatalf("source_finding_id 应连接到漏洞图节点: %+v", edges)
-	}
-	if hasGraphEdge(edges, database.GraphEdge{
-		SrcID: finding.ID,
-		DstID: derivedIntentID,
-		Rel:   "derived_from",
-	}) {
-		t.Fatalf("source_finding_id 不应直接使用业务漏洞 ID 建边: %+v", edges)
-	}
-	for intentNodeID := range followUps {
-		if !hasGraphEdge(edges, database.GraphEdge{
-			SrcID: findingNodeID,
-			DstID: intentNodeID,
-			Rel:   "derived_from",
-		}) {
-			t.Fatalf("缺少 finding->intent derived_from 边: %s", intentNodeID)
-		}
-	}
-}
-
-func TestFindingFollowUpRespectsProjectIntentCap(t *testing.T) {
-	service, ctx := openProjectToolService(t, true)
-	now := time.Now().UTC()
-	assetIDs := make([]string, 0, maxActiveIntentsPerProject/maxActiveIntentsPerAsset+1)
-	for index := 0; index < maxActiveIntentsPerProject/maxActiveIntentsPerAsset+1; index++ {
-		assetID := fmt.Sprintf("asset-intent-project-cap-%02d", index)
-		assetIDs = append(assetIDs, assetID)
-		if err := service.db.CreateAsset(ctx, database.Asset{
-			ID:          assetID,
-			ProjectID:   "project-tools",
-			OwnerUserID: "user-1",
-			Name:        fmt.Sprintf("项目级上限资产 %02d", index),
-			Kind:        "url",
-			Value:       fmt.Sprintf("https://intent-cap-%02d.example.com", index),
-			Status:      "active",
-			Criticality: "medium",
-			CreatedAt:   now,
-			UpdatedAt:   now,
-		}); err != nil {
-			t.Fatalf("创建资产 %d 失败: %v", index, err)
-		}
-	}
-	for index := 0; index < maxActiveIntentsPerProject; index++ {
-		assetID := assetIDs[index/maxActiveIntentsPerAsset]
-		if _, err := service.db.UpsertProjectGraphNode(ctx, database.GraphNode{
-			ID:         fmt.Sprintf("intent-cap-%03d", index),
-			ProjectID:  "project-tools",
-			Kind:       "intent",
-			Title:      fmt.Sprintf("项目级意图 %03d", index),
-			Status:     "open",
-			Confidence: 70,
-			AssetID:    assetID,
-			CreatedAt:  now,
-			UpdatedAt:  now,
-		}); err != nil {
-			t.Fatalf("写入项目级意图 %d 失败: %v", index, err)
-		}
-	}
-	findingAssetID := assetIDs[len(assetIDs)-1]
-	finding := &database.Vulnerability{
-		ID:                "finding-project-cap",
-		ProjectID:         "project-tools",
-		AssetID:           findingAssetID,
-		OwnerUserID:       "user-1",
-		Title:             "SQL 注入",
-		VulnerabilityType: "SQL注入",
-		Severity:          "high",
-		Status:            "open",
-		CreatedAt:         now,
-		UpdatedAt:         now,
-	}
-	if err := service.spawnFindingFollowUpIntents(ctx, "project-tools", finding); err != nil {
-		t.Fatalf("项目级意图达到上限时不应报错: %v", err)
-	}
-	nodes, err := service.db.ListProjectGraphNodes(ctx, "project-tools")
-	if err != nil {
-		t.Fatalf("读取攻击路径失败: %v", err)
-	}
-	for _, node := range nodes {
-		if node.Kind == "intent" && node.Source == "finding-follow-up" {
-			t.Fatalf("达到项目级上限后不应继续派生意图: %+v", node)
-		}
-	}
-}
-
 func TestBlockedIntentSpawnsAlternative(t *testing.T) {
+	enableAutomaticBlockedAlternativesForTest(t)
 	service, ctx := openProjectToolService(t, true)
 	if _, err := invokeProjectTool(t, service, ctx, "project_add_intent", map[string]interface{}{
 		"title": "验证受保护接口",
@@ -376,6 +335,7 @@ func TestBlockedIntentSpawnsAlternative(t *testing.T) {
 }
 
 func TestRecoverBlockedIntentAlternatives(t *testing.T) {
+	enableAutomaticBlockedAlternativesForTest(t)
 	service, ctx := openProjectToolService(t, true)
 	now := time.Now().UTC()
 	if err := service.db.CreateProjectGraphNode(ctx, database.GraphNode{
@@ -476,52 +436,8 @@ func TestIntentSourceRejectsArchivedFact(t *testing.T) {
 	}
 }
 
-func TestFindingFollowUpDoesNotReopenTerminalIntent(t *testing.T) {
-	service, ctx := openProjectToolService(t, true)
-	if _, err := invokeProjectTool(t, service, ctx, "project_report_finding", standardFindingArgs(map[string]interface{}{
-		"title": "SQL 注入", "severity": "high", "target": "https://a.com/x?id=1",
-		"poc": "id=1 AND 1=1", "evidence_refs": []string{completedToolRef(t, service, ctx, "sqlmap")},
-	})); err != nil {
-		t.Fatalf("上报漏洞失败: %v", err)
-	}
-	nodes, err := service.db.ListProjectGraphNodes(ctx, "project-tools")
-	if err != nil {
-		t.Fatalf("读取攻击路径失败: %v", err)
-	}
-	followUpID := ""
-	for _, node := range nodes {
-		if node.Kind == "intent" && node.Source == "finding-follow-up" {
-			followUpID = node.ID
-			break
-		}
-	}
-	if followUpID == "" {
-		t.Fatalf("未找到漏洞后续意图: %+v", nodes)
-	}
-	followUp, err := service.db.GetProjectGraphNode(ctx, followUpID, "project-tools")
-	if err != nil {
-		t.Fatalf("读取后续意图失败: %v", err)
-	}
-	followUp.Status = "done"
-	if err := service.db.UpdateProjectGraphNode(ctx, *followUp); err != nil {
-		t.Fatalf("完成后续意图失败: %v", err)
-	}
-	if _, err := invokeProjectTool(t, service, ctx, "project_report_finding", standardFindingArgs(map[string]interface{}{
-		"title": "SQL 注入", "severity": "high", "target": "https://a.com/x?id=1",
-		"poc": "id=1 AND 1=1", "evidence_refs": []string{completedToolRef(t, service, ctx, "sqlmap")},
-	})); err != nil {
-		t.Fatalf("重复上报漏洞失败: %v", err)
-	}
-	followUp, err = service.db.GetProjectGraphNode(ctx, followUpID, "project-tools")
-	if err != nil {
-		t.Fatalf("重新读取后续意图失败: %v", err)
-	}
-	if followUp.Status != "done" {
-		t.Fatalf("重复上报不应重开已完成后续意图: %+v", followUp)
-	}
-}
-
 func TestBlockedIntentWithTerminalChildStillSpawnsAlternative(t *testing.T) {
+	enableAutomaticBlockedAlternativesForTest(t)
 	service, ctx := openProjectToolService(t, true)
 	now := time.Now().UTC()
 	blocked := database.GraphNode{
@@ -554,6 +470,7 @@ func TestBlockedIntentWithTerminalChildStillSpawnsAlternative(t *testing.T) {
 }
 
 func TestBlockedIntentMarksCapacityBlockedWhenQuotaFull(t *testing.T) {
+	enableAutomaticBlockedAlternativesForTest(t)
 	service, ctx := openProjectToolService(t, true)
 	now := time.Now().UTC()
 	if err := service.db.CreateAsset(ctx, database.Asset{
@@ -595,6 +512,15 @@ func TestBlockedIntentMarksCapacityBlockedWhenQuotaFull(t *testing.T) {
 	if stored.Status != "capacity_blocked" {
 		t.Fatalf("容量满时应标记 capacity_blocked: %+v", stored)
 	}
+}
+
+func enableAutomaticBlockedAlternativesForTest(t *testing.T) {
+	t.Helper()
+	previous := automaticBlockedAlternativesEnabled
+	automaticBlockedAlternativesEnabled = true
+	t.Cleanup(func() {
+		automaticBlockedAlternativesEnabled = previous
+	})
 }
 
 func hasGraphEdge(edges []database.GraphEdge, want database.GraphEdge) bool {

@@ -7,21 +7,25 @@ import (
 )
 
 type AssetCloseoutStatus struct {
-	AssetID          string   `json:"assetId"`
-	CanClose         bool     `json:"canClose"`
-	Missing          []string `json:"missing"`
-	TestsTotal       int      `json:"testsTotal"`
-	TestsCovered     int      `json:"testsCovered"`
-	TestsOpen        int      `json:"testsOpen"`
-	TestsBlocked     int      `json:"testsBlocked"`
-	TestsSuspicious  int      `json:"testsSuspicious"`
-	RequiredOpen     int      `json:"requiredOpen"`
-	RequiredBlocked  int      `json:"requiredBlocked"`
-	RequiredSuspect  int      `json:"requiredSuspicious"`
-	OpenIntents      int      `json:"openIntents"`
-	EvidenceGaps     int      `json:"evidenceGaps"`
-	Authorization    string   `json:"authorizationState"`
-	CurrentWorkState string   `json:"currentWorkState"`
+	AssetID             string   `json:"assetId"`
+	CanClose            bool     `json:"canClose"`
+	Missing             []string `json:"missing"`
+	TestsTotal          int      `json:"testsTotal"`
+	TestsCovered        int      `json:"testsCovered"`
+	TestsOpen           int      `json:"testsOpen"`
+	TestsBlocked        int      `json:"testsBlocked"`
+	TestsBlockedDebt    int      `json:"testsBlockedDebt"`
+	TestsSuspicious     int      `json:"testsSuspicious"`
+	TestsExhausted      int      `json:"testsExhausted"`
+	RequiredOpen        int      `json:"requiredOpen"`
+	RequiredBlocked     int      `json:"requiredBlocked"`
+	RequiredBlockedDebt int      `json:"requiredBlockedDebt"`
+	RequiredSuspect     int      `json:"requiredSuspicious"`
+	RequiredExhausted   int      `json:"requiredExhausted"`
+	OpenIntents         int      `json:"openIntents"`
+	EvidenceGaps        int      `json:"evidenceGaps"`
+	Authorization       string   `json:"authorizationState"`
+	CurrentWorkState    string   `json:"currentWorkState"`
 }
 
 // AssetCloseoutStatus is the deterministic gate used before an asset can be
@@ -87,10 +91,14 @@ func (db *DB) AssetCloseoutStatus(
 		status.TestsCovered = item.TestsCovered
 		status.TestsOpen = item.TestsOpen
 		status.TestsBlocked = item.TestsBlocked
+		status.TestsBlockedDebt = item.TestsBlockedDebt
 		status.TestsSuspicious = item.TestsSuspicious
+		status.TestsExhausted = item.TestsExhausted
 		status.RequiredOpen = item.RequiredOpen
 		status.RequiredBlocked = item.RequiredBlocked
+		status.RequiredBlockedDebt = item.RequiredBlockedDebt
 		status.RequiredSuspect = item.RequiredSuspicious
+		status.RequiredExhausted = item.RequiredExhausted
 		status.EvidenceGaps += item.FindingsWithoutEvidence
 		break
 	}
@@ -102,25 +110,33 @@ func (db *DB) AssetCloseoutStatus(
 		status.CanClose = false
 		status.Missing = append(status.Missing, fmt.Sprintf("仍有 %d 项必选测试未完成", status.RequiredOpen))
 	}
-	if status.RequiredBlocked > 0 {
+	if status.RequiredBlockedDebt > 0 {
 		status.CanClose = false
-		status.Missing = append(status.Missing, fmt.Sprintf("仍有 %d 项必选测试被阻断", status.RequiredBlocked))
+		status.Missing = append(status.Missing, fmt.Sprintf("仍有 %d 项必选测试因普通执行问题被阻断", status.RequiredBlockedDebt))
 	}
 	if status.RequiredSuspect > 0 {
 		status.CanClose = false
 		status.Missing = append(status.Missing, fmt.Sprintf("仍有 %d 项必选测试结果可疑", status.RequiredSuspect))
 	}
+	if status.RequiredExhausted > 0 {
+		status.CanClose = false
+		status.Missing = append(status.Missing, fmt.Sprintf("仍有 %d 项必选测试耗尽但未完成", status.RequiredExhausted))
+	}
 	if status.TestsOpen > 0 {
 		status.CanClose = false
 		status.Missing = append(status.Missing, fmt.Sprintf("仍有 %d 项测试未收敛", status.TestsOpen))
 	}
-	if status.TestsBlocked > 0 {
+	if status.TestsBlockedDebt > 0 {
 		status.CanClose = false
-		status.Missing = append(status.Missing, fmt.Sprintf("仍有 %d 项测试被阻断", status.TestsBlocked))
+		status.Missing = append(status.Missing, fmt.Sprintf("仍有 %d 项测试因普通执行问题被阻断", status.TestsBlockedDebt))
 	}
 	if status.TestsSuspicious > 0 {
 		status.CanClose = false
 		status.Missing = append(status.Missing, fmt.Sprintf("仍有 %d 项测试结果可疑", status.TestsSuspicious))
+	}
+	if status.TestsExhausted > 0 {
+		status.CanClose = false
+		status.Missing = append(status.Missing, fmt.Sprintf("仍有 %d 项测试耗尽但未完成", status.TestsExhausted))
 	}
 
 	nodes, err := db.ListProjectGraphNodesByAsset(ctx, projectID, assetID)

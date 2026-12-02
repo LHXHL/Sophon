@@ -82,3 +82,57 @@ func TestListProjectIntentsPageFiltersAndExpiresDerived(t *testing.T) {
 		t.Fatalf("旧派生意图状态错误: %+v err=%v", old, err)
 	}
 }
+
+func TestReconcileProjectIntentStatusFromTests(t *testing.T) {
+	db := openGraphSyncTestDB(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	project := Project{
+		ID: "project-intent-reconcile", OwnerUserID: "user-1", Name: "reconcile",
+		Status: "active", CreatedAt: now, UpdatedAt: now,
+	}
+	if err := db.CreateProject(ctx, project); err != nil {
+		t.Fatal(err)
+	}
+	for _, node := range []GraphNode{
+		{ID: "intent-done-reconcile", ProjectID: project.ID, Kind: "intent", Title: "已完成", Status: "open", CreatedAt: now, UpdatedAt: now},
+		{ID: "intent-mixed-reconcile", ProjectID: project.ID, Kind: "intent", Title: "混合", Status: "done", CreatedAt: now, UpdatedAt: now},
+		{ID: "intent-blocked-reconcile", ProjectID: project.ID, Kind: "intent", Title: "完成但有阻断", Status: "done", CreatedAt: now, UpdatedAt: now},
+		{ID: "intent-exhausted-reconcile", ProjectID: project.ID, Kind: "intent", Title: "完成但有耗尽", Status: "done", CreatedAt: now, UpdatedAt: now},
+		{ID: "intent-stopped-reconcile", ProjectID: project.ID, Kind: "intent", Title: "用户停止", Status: "stopped", CreatedAt: now, UpdatedAt: now},
+	} {
+		if err := db.CreateProjectGraphNode(ctx, node); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, item := range []ProjectTestResult{
+		{ProjectID: project.ID, Dimension: "完成测试", Technique: "http", Status: "confirmed", ExecutionState: ProjectExecutionDone, OutcomeState: ProjectOutcomeConfirmed, IntentID: "intent-done-reconcile", CreatedAt: now, UpdatedAt: now},
+		{ProjectID: project.ID, Dimension: "混合测试-完成", Technique: "http", Status: "tested_clean", ExecutionState: ProjectExecutionDone, OutcomeState: ProjectOutcomeClean, IntentID: "intent-mixed-reconcile", CreatedAt: now, UpdatedAt: now},
+		{ProjectID: project.ID, Dimension: "混合测试-待办", Technique: "http", Status: "untested", ExecutionState: ProjectExecutionOpen, OutcomeState: ProjectOutcomeUnknown, IntentID: "intent-mixed-reconcile", CreatedAt: now, UpdatedAt: now},
+		{ProjectID: project.ID, Dimension: "完成但有阻断-完成", Technique: "http", Status: "tested_clean", ExecutionState: ProjectExecutionDone, OutcomeState: ProjectOutcomeClean, IntentID: "intent-blocked-reconcile", CreatedAt: now, UpdatedAt: now},
+		{ProjectID: project.ID, Dimension: "完成但有阻断-阻塞", Technique: "http", Status: "blocked", ExecutionState: ProjectExecutionBlocked, OutcomeState: ProjectOutcomeUnknown, IntentID: "intent-blocked-reconcile", CreatedAt: now, UpdatedAt: now},
+		{ProjectID: project.ID, Dimension: "完成但有耗尽-完成", Technique: "http", Status: "tested_clean", ExecutionState: ProjectExecutionDone, OutcomeState: ProjectOutcomeClean, IntentID: "intent-exhausted-reconcile", CreatedAt: now, UpdatedAt: now},
+		{ProjectID: project.ID, Dimension: "完成但有耗尽-耗尽", Technique: "http", Status: "exhausted", ExecutionState: ProjectExecutionExhausted, OutcomeState: ProjectOutcomeUnknown, IntentID: "intent-exhausted-reconcile", CreatedAt: now, UpdatedAt: now},
+		{ProjectID: project.ID, Dimension: "停止测试", Technique: "http", Status: "confirmed", ExecutionState: ProjectExecutionDone, OutcomeState: ProjectOutcomeConfirmed, IntentID: "intent-stopped-reconcile", CreatedAt: now, UpdatedAt: now},
+	} {
+		if _, err := db.UpsertProjectTestResult(ctx, item); err != nil {
+			t.Fatal(err)
+		}
+	}
+	changed, err := db.ReconcileProjectIntentStatuses(ctx, project.ID)
+	if err != nil || changed != 4 {
+		t.Fatalf("意图一致性修复失败: changed=%d err=%v", changed, err)
+	}
+	for intentID, want := range map[string]string{
+		"intent-done-reconcile":      "done",
+		"intent-mixed-reconcile":     "open",
+		"intent-blocked-reconcile":   "blocked",
+		"intent-exhausted-reconcile": "exhausted",
+		"intent-stopped-reconcile":   "stopped",
+	} {
+		node, err := db.GetProjectGraphNode(ctx, intentID, project.ID)
+		if err != nil || node == nil || node.Status != want {
+			t.Fatalf("意图 %s 状态错误: %+v err=%v", intentID, node, err)
+		}
+	}
+}

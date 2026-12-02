@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
+	"net/url"
 	"regexp"
 	"strings"
 	"time"
@@ -16,25 +18,29 @@ import (
 
 	"sophon/internal/database"
 	"sophon/internal/execctx"
+	"sophon/internal/workprofile"
 )
 
 const (
 	maxHypothesesPerPlan   = 4
-	maxFollowUpPerFinding  = 5
 	assetAccessBlockLimit  = 2
 	assetAccessBlockWindow = 10 * time.Minute
 	accessBlockReasonTag   = "[access_block:"
 )
 
 type hypothesisInput struct {
-	AssetID          string   `json:"asset_id"`
-	ParentIDs        []string `json:"parent_ids"`
-	Dimension        string   `json:"dimension"`
-	Technique        string   `json:"technique"`
-	Rationale        string   `json:"rationale"`
-	ExpectedEvidence string   `json:"expected_evidence"`
-	Priority         int      `json:"priority"`
-	Required         *bool    `json:"required"`
+	AssetID          string          `json:"asset_id"`
+	ParentIDs        []string        `json:"parent_ids"`
+	Dimension        string          `json:"dimension"`
+	Technique        string          `json:"technique"`
+	Rationale        string          `json:"rationale"`
+	ExpectedEvidence string          `json:"expected_evidence"`
+	AnalysisPhase    string          `json:"analysis_phase"`
+	Requires         []string        `json:"requires"`
+	Produces         []string        `json:"produces"`
+	Priority         int             `json:"priority"`
+	Required         *bool           `json:"required"`
+	CoverageSpec     json.RawMessage `json:"coverage_spec"`
 }
 
 var highRiskUploadEntryAliases = []struct {
@@ -57,10 +63,10 @@ var uploadEvidenceLocatorPattern = regexp.MustCompile(
 func (s *Service) planHypothesesTool() tool.BaseTool {
 	return &jsonTool{
 		name: "project_plan_hypotheses",
-		desc: "批量规划结构化安全测试假设。每个假设包含资产、测试维度、技术、依据、预期证据和优先级。",
+		desc: "批量规划结构化安全测试假设。每个假设包含资产、测试维度、技术、依据、预期证据和优先级。源码/二进制任务必须使用 analysis_phase（inventory/mapping/analysis/verification），首批只能有 inventory；后续阶段用 requires 声明依赖的 Fact key，未满足时进入 blocked，由 Fact 写入自动解锁。",
 		params: map[string]*schema.ParameterInfo{
 			"hypotheses_json": stringParam(
-				`JSON 数组，单次最多 4 个，例如 [{"asset_id":"asset-1","parent_ids":["fact-node-1"],"dimension":"SQL注入","technique":"time-based","rationale":"数据库参数未参数化","expected_evidence":"可重复延时响应","priority":80}]；源码或附件级审计可省略 asset_id`,
+				`JSON 数组，单次最多 4 个。源码/二进制示例：[{"dimension":"JAR 解包与框架/依赖/配置清单","technique":"artifact_inventory","analysis_phase":"inventory","produces":["infra/artifact/inventory","infra/dependency/inventory","infra/config/inventory"],"rationale":"先建立审计对象模型","expected_evidence":"包结构、依赖和配置清单","priority":95},{"dimension":"Controller 路由与鉴权映射","technique":"route_auth_mapping","analysis_phase":"mapping","requires":["infra/artifact/inventory","infra/dependency/inventory"],"produces":["business/route/inventory","auth/components"],"rationale":"基于 Inventory 再做入口映射","expected_evidence":"路由表、鉴权规则和匿名入口","priority":90}]；未满足 requires 的假设会保持 blocked。parent_ids 只表示来源关系，不表示依赖。Web 渗透仍可使用 coverage_spec 区分 empty/single/batch/bounded_enumeration。`,
 				true,
 			),
 		},
@@ -71,6 +77,8 @@ func (s *Service) planHypothesesTool() tool.BaseTool {
 			if err := decodeToolArgs(raw, &request); err != nil {
 				return "", err
 			}
+			s.graphWriteMu.Lock()
+			defer s.graphWriteMu.Unlock()
 			_, userID, projectID, err := s.currentProject(ctx)
 			if err != nil {
 				return "", err
@@ -101,6 +109,8 @@ func (s *Service) planHypothesesTool() tool.BaseTool {
 			}
 			skipped := 0
 			planned := 0
+			convergenceSkipped := false
+			budgetMessage := ""
 			assetlessSourceAudit, err := s.allowAssetlessSourceAudit(ctx, projectID, userID)
 			if err != nil {
 				return "", err
@@ -110,14 +120,19 @@ func (s *Service) planHypothesesTool() tool.BaseTool {
 				return "", fmt.Errorf("读取现有假设失败: %w", err)
 			}
 			plannedDimensions := make([]hypothesisDimensionRef, 0, len(activeHypotheses))
+			auditInventoryPlanned := map[string]bool{}
 			for _, item := range activeHypotheses {
 				switch item.ExecutionState {
 				case database.ProjectExecutionOpen,
 					database.ProjectExecutionRunning,
 					database.ProjectExecutionPaused:
+					if item.AnalysisPhase == "inventory" {
+						auditInventoryPlanned[strings.TrimSpace(item.AssetID)] = true
+					}
 					plannedDimensions = append(plannedDimensions, hypothesisDimensionRef{
-						AssetID:   item.AssetID,
-						Dimension: item.Dimension,
+						AssetID:     item.AssetID,
+						Dimension:   item.Dimension,
+						CoverageKey: item.CoverageKey,
 					})
 				}
 			}
@@ -143,7 +158,51 @@ func (s *Service) planHypothesesTool() tool.BaseTool {
 						continue
 					}
 				} else if !assetlessSourceAudit {
-					return "", fmt.Errorf("asset_id 不能为空；只有项目无网络资产且存在上传附件时才能创建源码审计假设")
+					return "", fmt.Errorf("asset_id 不能为空；只有源码/App 任务或存在上传附件时才能创建项目级审计假设")
+				}
+				profile := s.resolveWorkProfile("", "", "")
+				if assetID != "" {
+					asset, assetErr := s.db.GetAsset(ctx, assetID, userID)
+					if assetErr != nil {
+						return "", fmt.Errorf("读取资产 Work Profile 失败: %w", assetErr)
+					}
+					profile = s.resolveWorkProfileForAsset(asset)
+					if !isAuditWorkProfile(profile) {
+						switch strings.ToLower(strings.TrimSpace(asset.Kind)) {
+						case "source":
+							profile.ID = workprofile.SourceAudit
+							profile.Version = 1
+						case "artifact":
+							profile.ID = workprofile.BinaryStatic
+							profile.Version = 1
+						}
+					}
+				} else {
+					profile = s.resolveWorkProfile("source", "", workprofile.SourceAudit)
+				}
+				dependencyDecision, dependencyErr := s.resolveAuditDependencyDecision(
+					ctx,
+					projectID,
+					assetID,
+					profile,
+					input.AnalysisPhase,
+					input.Requires,
+					input.Produces,
+				)
+				if dependencyErr != nil {
+					return "", dependencyErr
+				}
+				if isAuditWorkProfile(profile) {
+					if !dependencyDecision.InventoryReady &&
+						dependencyDecision.Phase != "inventory" {
+						skipped++
+						continue
+					}
+					if dependencyDecision.Phase == "inventory" &&
+						auditInventoryPlanned[assetID] {
+						skipped++
+						continue
+					}
 				}
 				parentNodes, err := s.resolveHypothesisParents(
 					ctx,
@@ -160,7 +219,23 @@ func (s *Service) planHypothesesTool() tool.BaseTool {
 					skipped++
 					continue
 				}
-				if overlappingHypothesisIndex(plannedDimensions, assetID, dimension) >= 0 {
+				if isConvergenceOnlyDimension(dimension) {
+					skipped++
+					convergenceSkipped = true
+					continue
+				}
+				coverageKey, coverageSpec, err := database.NormalizeProjectTestCoverage(
+					string(input.CoverageSpec),
+					technique,
+				)
+				if err != nil {
+					return "", err
+				}
+				if coverageKey != "" && plannedCoverageKeyExists(plannedDimensions, assetID, coverageKey) {
+					skipped++
+					continue
+				}
+				if coverageKey == "" && overlappingHypothesisIndex(plannedDimensions, assetID, dimension) >= 0 {
 					skipped++
 					continue
 				}
@@ -182,30 +257,62 @@ func (s *Service) planHypothesesTool() tool.BaseTool {
 				if input.Required != nil {
 					required = *input.Required
 				}
-				if existing, existingErr := s.db.GetProjectTestResult(
-					ctx,
-					projectID,
-					assetID,
-					dimension,
-					technique,
-				); existingErr == nil && existing != nil {
+				var existing *database.ProjectTestResult
+				var existingErr error
+				if coverageKey != "" {
+					existing, existingErr = s.db.GetProjectTestResultByCoverageKey(
+						ctx,
+						projectID,
+						assetID,
+						coverageKey,
+					)
+				} else {
+					existing, existingErr = s.db.GetProjectTestResult(
+						ctx,
+						projectID,
+						assetID,
+						dimension,
+						technique,
+					)
+				}
+				if existingErr == nil && existing != nil {
 					skipped++
 					continue
 				} else if existingErr != nil && !errors.Is(existingErr, sql.ErrNoRows) {
 					return "", fmt.Errorf("检查已有测试意图失败: %w", existingErr)
+				}
+				slots, limitMessage, err := s.activeGraphNodeCapacity(
+					ctx,
+					projectID,
+					"intent",
+					assetID,
+				)
+				if err != nil {
+					return "", err
+				}
+				if limitMessage != "" {
+					budgetMessage = limitMessage
+					break
+				}
+				if slots <= 0 {
+					budgetMessage = "当前资产探索预算已耗尽，请停止新增假设并汇总残余方向。"
+					break
 				}
 				now := time.Now().UTC()
 				intentTitle := strings.TrimSpace(dimension)
 				if technique != "" {
 					intentTitle += " · " + technique
 				}
+				hypothesisStatus, intentStatus, executionState, stateReason := auditDependencyStatus(
+					dependencyDecision,
+				)
 				intentNode := database.GraphNode{
 					ID:         randomID(),
 					ProjectID:  projectID,
 					Kind:       "intent",
 					Title:      truncateProjectText(intentTitle, projectToolShortText),
 					Detail:     truncateProjectText(input.Rationale, projectToolLongText),
-					Status:     "open",
+					Status:     intentStatus,
 					Confidence: 70,
 					AssetID:    assetID,
 					Source:     "planner",
@@ -233,27 +340,71 @@ func (s *Service) planHypothesesTool() tool.BaseTool {
 						CreatedAt: now,
 					})
 				}
-				_, err = s.db.CreateProjectIntentWithHypothesis(ctx, intentNode, edges, database.ProjectTestResult{
+				hypothesis := database.ProjectTestResult{
 					ProjectID:            projectID,
 					AssetID:              assetID,
 					Dimension:            dimension,
 					Technique:            technique,
-					Status:               "untested",
+					CoverageKey:          coverageKey,
+					CoverageSpec:         coverageSpec,
+					Status:               hypothesisStatus,
+					ExecutionState:       executionState,
+					StateReason:          stateReason,
 					IntentID:             intentNode.ID,
 					OriginConversationID: execctx.ConversationID(ctx),
 					OriginRunID:          execctx.RunID(ctx),
 					Rationale:            truncateProjectText(input.Rationale, projectToolLongText),
 					Expected:             truncateProjectText(input.ExpectedEvidence, projectToolLongText),
+					AnalysisPhase:        dependencyDecision.Phase,
+					Requires:             dependencyDecision.Requires,
+					Produces:             dependencyDecision.Produces,
 					Priority:             priority,
 					Required:             required,
 					CreatedAt:            now,
-				})
+				}
+				applyWorkProfileToHypothesis(&hypothesis, profile)
+				if err := s.ensureExecutionScopeForIntent(
+					ctx,
+					userID,
+					projectID,
+					&hypothesis,
+				); err != nil {
+					return "", err
+				}
+				savedHypothesis, err := s.db.CreateProjectIntentWithHypothesis(ctx, intentNode, edges, hypothesis)
 				if err != nil {
 					return "", fmt.Errorf("写入测试假设失败: %w", err)
 				}
+				if dependencyDecision.Blocked {
+					s.auditAuditDAG(
+						ctx,
+						"audit_dag.dependency_blocked",
+						projectID,
+						assetID,
+						fmt.Sprintf(
+							"hypothesis=%s phase=%s requires=%s reason=%s",
+							savedHypothesis.ID,
+							dependencyDecision.Phase,
+							strings.Join(dependencyDecision.Requires, ","),
+							dependencyDecision.Reason,
+						),
+					)
+				}
+				if dependencyDecision.Phase == "inventory" {
+					auditInventoryPlanned[assetID] = true
+				}
+				s.auditWorkProfileSelection(
+					ctx,
+					userID,
+					projectID,
+					assetID,
+					profile,
+					"intent="+dimension,
+				)
 				plannedDimensions = append(plannedDimensions, hypothesisDimensionRef{
-					AssetID:   assetID,
-					Dimension: dimension,
+					AssetID:     assetID,
+					Dimension:   dimension,
+					CoverageKey: coverageKey,
 				})
 				planned++
 			}
@@ -261,11 +412,17 @@ func (s *Service) planHypothesesTool() tool.BaseTool {
 				s.syncProjectGraph(ctx, projectID, userID)
 			}
 			message := fmt.Sprintf("测试假设已规划：写入 %d 个，跳过 %d 个。", planned, skipped)
+			if budgetMessage != "" {
+				message += " " + budgetMessage + "；后续不要继续新增假设。"
+			}
 			if maxHypotheses > 0 && total+planned >= maxHypotheses {
 				message += fmt.Sprintf(
 					" 活跃假设已达到上限 %d；后续不要继续新增假设，直接使用 project_record_fact 和 project_record_test 写回事实与测试结果。",
 					maxHypotheses,
 				)
+			}
+			if convergenceSkipped {
+				message += " 已拦截“收敛写回”型重复意图；请使用 project_recheck_hypothesis 复用原 hypothesis。"
 			}
 			if handle := s.orchestrationFor(execctx.ConversationID(ctx)); handle != nil {
 				handle.signalWorkers()
@@ -273,6 +430,12 @@ func (s *Service) planHypothesesTool() tool.BaseTool {
 			return message, nil
 		},
 	}
+}
+
+func isConvergenceOnlyDimension(dimension string) bool {
+	value := strings.ToLower(strings.TrimSpace(dimension))
+	return strings.Contains(value, "收敛写回") ||
+		(strings.Contains(value, "关闭遗留") && strings.Contains(value, "suspicious"))
 }
 
 func (s *Service) resolveHypothesisParents(
@@ -301,8 +464,24 @@ func (s *Service) resolveHypothesisParents(
 }
 
 type hypothesisDimensionRef struct {
-	AssetID   string
-	Dimension string
+	AssetID     string
+	Dimension   string
+	CoverageKey string
+}
+
+func plannedCoverageKeyExists(items []hypothesisDimensionRef, assetID, coverageKey string) bool {
+	assetID = strings.TrimSpace(assetID)
+	coverageKey = strings.TrimSpace(coverageKey)
+	if coverageKey == "" {
+		return false
+	}
+	for _, item := range items {
+		if strings.TrimSpace(item.AssetID) == assetID &&
+			strings.TrimSpace(item.CoverageKey) == coverageKey {
+			return true
+		}
+	}
+	return false
 }
 
 func overlappingHypothesisIndex(
@@ -402,7 +581,7 @@ func (s *Service) listHypothesesTool() tool.BaseTool {
 			var builder strings.Builder
 			matched := 0
 			for _, item := range items {
-				if query != "" && !projectTextMatches(query, item.Dimension, item.Technique, item.Rationale, item.Expected, item.AssetID, item.ID) {
+				if query != "" && !projectTextMatches(query, item.Dimension, item.Technique, item.CoverageSpec, item.Rationale, item.Expected, item.AssetID, item.ID) {
 					continue
 				}
 				if matched >= limit {
@@ -429,6 +608,9 @@ func (s *Service) listHypothesesTool() tool.BaseTool {
 				}
 				if item.StateReason != "" {
 					builder.WriteString("  状态原因: " + truncateProjectText(item.StateReason, projectToolShortText) + "\n")
+				}
+				if item.CoverageSpec != "" && item.CoverageSpec != "{}" {
+					builder.WriteString("  Coverage: " + truncateProjectText(item.CoverageSpec, projectToolShortText) + "\n")
 				}
 			}
 			return capProjectOutput(&builder), nil
@@ -528,6 +710,17 @@ func (s *Service) completeHypothesisTool() tool.BaseTool {
 			evidence := truncateProjectText(request.Evidence, projectToolLongText)
 			evidenceRefs := append([]string(nil), request.EvidenceRefs...)
 			stateReason := strings.TrimSpace(request.StateReason)
+			findingID := strings.TrimSpace(request.FindingID)
+			if err := s.validateStructuredCoverageEvidence(
+				ctx,
+				projectID,
+				userID,
+				*item,
+				status,
+				evidenceRefs,
+			); err != nil {
+				return "", err
+			}
 			switch status {
 			case "tested_clean":
 				if result == "" || (evidence == "" && len(evidenceRefs) == 0) {
@@ -547,15 +740,24 @@ func (s *Service) completeHypothesisTool() tool.BaseTool {
 					return "", fmt.Errorf("suspicious 必须提供测试结论")
 				}
 			case "confirmed":
-				if strings.TrimSpace(request.FindingID) == "" {
+				if findingID == "" {
 					return "", fmt.Errorf("confirmed 必须关联 finding_id")
 				}
 				if evidence == "" && len(evidenceRefs) == 0 {
 					return "", fmt.Errorf("confirmed 必须提供证据")
 				}
-				if _, err := s.validateProjectFindingID(ctx, projectID, userID, request.FindingID); err != nil {
+				resolvedFindingID, _, err := s.validateProjectFindingOrDraftReference(
+					ctx,
+					projectID,
+					userID,
+					findingID,
+					item.AssetID,
+					item.ID,
+				)
+				if err != nil {
 					return "", err
 				}
+				findingID = resolvedFindingID
 				if err := s.validateEvidenceReferences(ctx, projectID, userID, evidenceRefs, "high"); err != nil {
 					return "", err
 				}
@@ -578,9 +780,17 @@ func (s *Service) completeHypothesisTool() tool.BaseTool {
 			item.Result = result
 			item.Evidence = evidence
 			item.EvidenceRefs = evidenceRefs
+			if status == "blocked" || status == "exhausted" {
+				item.FailureCategory = classifyFailureCategory(
+					stateReason + "\n" + result + "\n" + evidence,
+				)
+			}
 			item.Confidence = clampInt(int(request.Confidence), 0, 100)
-			item.FindingID = strings.TrimSpace(request.FindingID)
+			item.FindingID = findingID
 			item.UpdatedAt = time.Now().UTC()
+			if err := s.ensureWorkProfileForIntent(ctx, userID, projectID, item); err != nil {
+				return "", err
+			}
 			saved, err := s.db.UpsertProjectTestResult(ctx, *item)
 			if err != nil {
 				return "", fmt.Errorf("完成测试假设失败: %w", err)
@@ -617,6 +827,225 @@ func (s *Service) completeHypothesisTool() tool.BaseTool {
 			return message, nil
 		},
 	}
+}
+
+func (s *Service) recheckHypothesisTool() tool.BaseTool {
+	return &jsonTool{
+		name: "project_recheck_hypothesis",
+		desc: "复用已有 suspicious/exhausted/blocked hypothesis 做一次最小复核并追加证据。禁止为了关闭遗留状态而新建“收敛写回”意图。",
+		params: map[string]*schema.ParameterInfo{
+			"hypothesis_id": stringParam("要复用的原测试 hypothesis id", true),
+			"reason":        stringParam("本次收敛复核原因和最小范围", true),
+		},
+		run: func(ctx context.Context, raw string) (string, error) {
+			if info, ok := execctx.Subagent(ctx); ok &&
+				strings.EqualFold(strings.TrimSpace(info.Kind), "worker") {
+				return "", fmt.Errorf("project_recheck_hypothesis 只允许主 Agent 或 Planner 使用")
+			}
+			var request struct {
+				HypothesisID string `json:"hypothesis_id"`
+				Reason       string `json:"reason"`
+			}
+			if err := decodeToolArgs(raw, &request); err != nil {
+				return "", err
+			}
+			_, _, projectID, err := s.currentProject(ctx)
+			if err != nil {
+				return "", err
+			}
+			item, err := s.db.GetProjectTestResultByID(ctx, projectID, request.HypothesisID)
+			if err != nil {
+				return "", fmt.Errorf("测试假设不存在: %w", err)
+			}
+			if scopeAssetID := currentAssetID(ctx); scopeAssetID != "" &&
+				!strings.EqualFold(scopeAssetID, item.AssetID) {
+				return "", fmt.Errorf("当前资产焦点只允许复核资产 %s 的 hypothesis", scopeAssetID)
+			}
+			if item.AssetID != "" {
+				blocked, err := s.db.ProjectAssetWorkBlocked(ctx, projectID, item.AssetID)
+				if err != nil {
+					return "", err
+				}
+				if blocked {
+					return "", fmt.Errorf("关联资产已被阻断，不能复核 hypothesis")
+				}
+			}
+			reason := strings.TrimSpace(request.Reason)
+			reopened, err := s.db.ReopenProjectHypothesisForRecheck(
+				ctx,
+				projectID,
+				execctx.ConversationID(ctx),
+				request.HypothesisID,
+				reason,
+			)
+			if err != nil {
+				return "", fmt.Errorf("重开原 hypothesis 失败: %w", err)
+			}
+			s.syncIntentNodeFromHypothesis(
+				ctx,
+				projectID,
+				reopened.IntentID,
+				database.ProjectExecutionOpen,
+				reason,
+			)
+			if handle := s.orchestrationFor(execctx.ConversationID(ctx)); handle != nil {
+				handle.signalPlanner()
+				handle.signalWorkers()
+			}
+			return fmt.Sprintf(
+				"已复用原 hypothesis %s 进入复核，状态 open；资产=%s，意图=%s",
+				reopened.ID,
+				orDefaultProjectToolValue(reopened.AssetID, "-"),
+				orDefaultProjectToolValue(reopened.IntentID, "-"),
+			), nil
+		},
+	}
+}
+
+func (s *Service) validateStructuredCoverageEvidence(
+	ctx context.Context,
+	projectID string,
+	userID string,
+	item database.ProjectTestResult,
+	status string,
+	evidenceRefs []string,
+) error {
+	if strings.TrimSpace(item.CoverageSpec) == "" ||
+		strings.TrimSpace(item.CoverageSpec) == "{}" {
+		return nil
+	}
+	switch status {
+	case "tested_clean", "suspicious", "confirmed", "exhausted":
+	default:
+		return nil
+	}
+	if len(evidenceRefs) == 0 {
+		return fmt.Errorf("%s 的结构化 coverage case 必须提供真实执行证据", status)
+	}
+	severity := "low"
+	if status == "confirmed" {
+		severity = "high"
+	}
+	if err := s.validateEvidenceReferences(ctx, projectID, userID, evidenceRefs, severity); err != nil {
+		return err
+	}
+	var spec database.ProjectTestCoverageSpec
+	if err := json.Unmarshal([]byte(item.CoverageSpec), &spec); err != nil {
+		return fmt.Errorf("coverage_spec 无效: %w", err)
+	}
+	for _, ref := range evidenceRefs {
+		originalRef := strings.TrimSpace(ref)
+		lowerRef := strings.ToLower(originalRef)
+		if strings.HasPrefix(lowerRef, "tool:") {
+			if strings.EqualFold(spec.Kind, "http") {
+				if s.coverageToolExecutionMatches(ctx, originalRef, userID, spec) {
+					return nil
+				}
+				continue
+			}
+			return nil
+		}
+		if strings.EqualFold(spec.Kind, "http") {
+			continue
+		}
+		if strings.HasPrefix(lowerRef, "artifact:") || strings.HasPrefix(lowerRef, "file:") {
+			return nil
+		}
+	}
+	return fmt.Errorf(
+		"%s coverage case 缺少匹配的执行证据，HTTP case 必须有匹配 endpoint/parameter 的 tool: 引用",
+		item.Dimension,
+	)
+}
+
+func (s *Service) coverageToolExecutionMatches(
+	ctx context.Context,
+	ref string,
+	userID string,
+	spec database.ProjectTestCoverageSpec,
+) bool {
+	ref = strings.TrimSpace(ref)
+	if len(ref) < len("tool:") || !strings.EqualFold(ref[:len("tool:")], "tool:") {
+		return false
+	}
+	id := strings.TrimSpace(ref[len("tool:"):])
+	if id == "" {
+		return false
+	}
+	execution, err := s.db.GetToolExecution(ctx, id)
+	if err != nil || execution == nil || execution.UserID != userID ||
+		(execution.Status != "completed" && execution.Status != "success") {
+		return false
+	}
+	raw, _ := json.Marshal(execution.Arguments)
+	payload := strings.ToLower(string(raw) + "\n" + execution.Result)
+	endpoint := strings.ToLower(strings.TrimSpace(spec.Endpoint))
+	if endpoint == "" {
+		return false
+	}
+	if !coverageMethodMatches(payload, spec.Method) {
+		return false
+	}
+	endpointMatched := strings.Contains(payload, endpoint)
+	if parsed, err := urlParseCoverageEndpoint(endpoint); err == nil &&
+		parsed != "" && strings.Contains(payload, strings.ToLower(parsed)) {
+		endpointMatched = true
+	}
+	if !endpointMatched {
+		return false
+	}
+	parameter := strings.ToLower(strings.TrimSpace(spec.Parameter))
+	return parameter == "" || coverageParameterMatches(payload, parameter)
+}
+
+func coverageMethodMatches(payload string, method string) bool {
+	method = strings.ToLower(strings.TrimSpace(method))
+	if method == "" {
+		return true
+	}
+	explicit := false
+	for _, candidate := range []string{"get", "post", "put", "patch", "delete", "head", "options"} {
+		if strings.Contains(payload, "-x "+candidate) ||
+			strings.Contains(payload, `"method":"`+candidate+`"`) ||
+			strings.Contains(payload, `"method": "`+candidate+`"`) ||
+			strings.Contains(payload, "requests."+candidate+"(") {
+			explicit = true
+			if candidate == method {
+				return true
+			}
+		}
+	}
+	return !explicit
+}
+
+func coverageParameterMatches(payload string, parameter string) bool {
+	if parameter == "" {
+		return true
+	}
+	for _, marker := range []string{
+		parameter + "=",
+		`"parameter":"` + parameter + `"`,
+		`"parameter": "` + parameter + `"`,
+		`"` + parameter + `":`,
+		`"` + parameter + `": `,
+		"?" + parameter,
+		"&" + parameter,
+		parameter + "%3d",
+		"'" + parameter + "'",
+	} {
+		if strings.Contains(payload, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func urlParseCoverageEndpoint(value string) (string, error) {
+	parsed, err := url.Parse(value)
+	if err != nil || parsed.Path == "" {
+		return "", err
+	}
+	return strings.ToLower(parsed.Path), nil
 }
 
 func resolveAccessBlockKind(explicit, stateReason, result, evidence string) string {
@@ -938,148 +1367,17 @@ func (s *Service) RequalifyLegacyUploadCleanHypotheses(ctx context.Context) (int
 			}
 			item.UpdatedAt = time.Now().UTC()
 			if _, err := s.db.UpsertProjectTestResult(ctx, item); err != nil {
+				if strings.Contains(err.Error(), "coverage_spec") ||
+					strings.Contains(err.Error(), "coverage case") {
+					log.Printf("agent: 跳过旧 coverage_spec 不合法的上传证据重分类 hypothesis=%s: %v", item.ID, err)
+					continue
+				}
 				return requalified, err
 			}
 			requalified++
 		}
 	}
 	return requalified, nil
-}
-
-func (s *Service) seedFollowUpHypotheses(
-	ctx context.Context,
-	projectID string,
-	finding database.Vulnerability,
-) {
-	if strings.TrimSpace(projectID) == "" || strings.TrimSpace(finding.ID) == "" ||
-		!shouldGenerateFollowUps(finding) {
-		return
-	}
-	maxHypotheses := s.configSnapshot().AgentMaxHypotheses
-	items := buildFollowUpHypotheses(finding)
-	if maxHypotheses > 0 {
-		total, err := s.db.CountProjectHypotheses(ctx, projectID)
-		if err != nil || total >= maxHypotheses {
-			return
-		}
-		remaining := maxHypotheses - total
-		if len(items) > remaining {
-			items = items[:remaining]
-		}
-	}
-	active, err := s.db.ListActiveProjectHypotheses(ctx, projectID)
-	if err != nil {
-		return
-	}
-	refs := make([]hypothesisDimensionRef, 0, len(active))
-	for _, item := range active {
-		refs = append(refs, hypothesisDimensionRef{
-			AssetID:   item.AssetID,
-			Dimension: item.Dimension,
-		})
-	}
-	for index := range items {
-		if overlappingHypothesisIndex(refs, items[index].AssetID, items[index].Dimension) >= 0 {
-			continue
-		}
-		items[index].ProjectID = projectID
-		if _, err := s.db.UpsertProjectTestResult(ctx, items[index]); err == nil {
-			refs = append(refs, hypothesisDimensionRef{
-				AssetID:   items[index].AssetID,
-				Dimension: items[index].Dimension,
-			})
-		}
-	}
-}
-
-func shouldGenerateFollowUps(finding database.Vulnerability) bool {
-	switch strings.ToLower(strings.TrimSpace(finding.Status)) {
-	case "pending_review", "fixed", "false_positive", "ignored", "closed", "dismissed", "resolved":
-		return false
-	case "confirmed":
-		return true
-	}
-	switch strings.ToLower(strings.TrimSpace(finding.VerificationState)) {
-	case "exploitable", "verified":
-		return true
-	}
-	switch strings.ToLower(strings.TrimSpace(finding.Severity)) {
-	case "critical", "high":
-		return true
-	default:
-		return false
-	}
-}
-
-func buildFollowUpHypotheses(finding database.Vulnerability) []database.ProjectTestResult {
-	now := time.Now().UTC()
-	assetID := strings.TrimSpace(finding.AssetID)
-	if assetID == "" {
-		return nil
-	}
-	vulnType := strings.ToLower(strings.TrimSpace(finding.VulnerabilityType + " " + finding.Title))
-	type candidate struct {
-		dimension string
-		technique string
-		reason    string
-		expected  string
-		priority  int
-	}
-	candidates := make([]candidate, 0, maxFollowUpPerFinding)
-	switch {
-	case strings.Contains(vulnType, "sql"):
-		candidates = []candidate{
-			{"SQL注入", "time-based", "验证时间盲注，补充 boolean/error 之外的可利用路径", "可重复的响应延时差异", 88},
-			{"SQL注入", "stacked-query", "确认数据库驱动是否允许多语句执行", "第二条 SQL 语句产生可观测副作用", 78},
-			{"SQL注入", "out-of-band", "验证带外读取或 DNS/HTTP 回连能力", "目标发起可识别的带外请求", 74},
-			{"参数变体", "adjacent-parameter", "检查同一接口的其他参数是否存在同类缺陷", "其他参数出现 SQL 差异回显", 82},
-			{"权限上下文", "auth-context", "比较匿名、低权限和管理员身份的注入表现", "不同权限下出现稳定差异", 76},
-		}
-	case strings.Contains(vulnType, "xss"):
-		candidates = []candidate{
-			{"XSS", "stored", "确认输入是否在其他页面持久化执行", "二次访问触发脚本执行", 88},
-			{"XSS", "dom", "检查前端 JavaScript 是否消费危险参数", "DOM 节点执行可控内容", 82},
-			{"XSS", "encoding-bypass", "验证 HTML、URL、JS 多层编码绕过", "绕过现有过滤并执行脚本", 80},
-			{"权限上下文", "auth-context", "检查不同角色和登录状态下的输出差异", "不同权限下出现稳定 XSS 差异", 74},
-		}
-	case strings.Contains(vulnType, "ssrf"):
-		candidates = []candidate{
-			{"SSRF", "dns", "验证 DNS 回连能力", "目标产生可识别的 DNS 查询", 88},
-			{"SSRF", "file", "检查本地文件读取协议", "返回本地文件内容或错误特征", 84},
-			{"SSRF", "internal-network", "探测可达的内网服务和云元数据", "内网服务或元数据端点返回响应", 90},
-			{"编码绕过", "encoding-bypass", "测试协议和地址编码绕过", "绕过 URL 校验并触发请求", 80},
-		}
-	default:
-		candidates = []candidate{
-			{"参数变体", "adjacent-parameter", "检查相邻参数和同接口其他入口", "发现同类或更强缺陷", 75},
-			{"权限上下文", "auth-context", "验证匿名、普通用户和管理员身份差异", "权限边界被绕过", 78},
-			{"编码绕过", "encoding-bypass", "测试过滤器与 WAF 绕过变体", "过滤规则被稳定绕过", 74},
-			{"链式利用", "exploit-chain", "评估与现有凭据、上传或 SSRF 的联动", "形成可验证的攻击链", 82},
-		}
-	}
-	items := make([]database.ProjectTestResult, 0, len(candidates))
-	for _, item := range candidates {
-		if strings.EqualFold(strings.TrimSpace(item.technique), strings.TrimSpace(finding.TestTechnique)) {
-			continue
-		}
-		items = append(items, database.ProjectTestResult{
-			ProjectID: finding.ProjectID,
-			AssetID:   assetID,
-			Dimension: item.dimension,
-			Technique: item.technique,
-			Status:    "untested",
-			Rationale: item.reason,
-			Expected:  item.expected,
-			Priority:  item.priority,
-			ParentID:  finding.ID,
-			Required:  false,
-			CreatedAt: now,
-		})
-		if len(items) >= maxFollowUpPerFinding {
-			break
-		}
-	}
-	return items
 }
 
 func clampInt(value, minimum, maximum int) int {

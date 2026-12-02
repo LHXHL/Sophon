@@ -18,12 +18,17 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+type settingsAgentService interface {
+	Reload(config.Config) error
+	ConfirmLLMKeyHealthy(string)
+}
+
 type SettingsHandler struct {
 	mu             sync.RWMutex
 	cfg            config.Config
 	db             *database.DB
 	knowledge      *knowledgepkg.Service
-	agent          *agentpkg.Service
+	agent          settingsAgentService
 	tasks          *task.Manager
 	configPath     string
 	llmKeyStatusMu sync.Mutex

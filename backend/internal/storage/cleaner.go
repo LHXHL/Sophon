@@ -62,6 +62,7 @@ var Categories = []Category{
 	{Name: "reduction", Label: "工具输出缓存", Kind: CategoryKindDirectory, Path: "tmp/reduction"},
 	{Name: "conversation_artifacts", Label: "会话产物", Kind: CategoryKindDirectory, Path: "data/conversation_artifacts"},
 	{Name: "chat_uploads", Label: "对话上传文件", Kind: CategoryKindDirectory, Path: "chat_uploads"},
+	{Name: "asset_screenshots", Label: "资产截图", Kind: CategoryKindDirectory, Path: "data/asset_screenshots"},
 }
 
 var safeCategoryPaths = map[string]string{
@@ -69,6 +70,7 @@ var safeCategoryPaths = map[string]string{
 	"reduction":              "tmp/reduction",
 	"conversation_artifacts": "data/conversation_artifacts",
 	"chat_uploads":           "chat_uploads",
+	"asset_screenshots":      "data/asset_screenshots",
 }
 
 // ConversationScopedCategories 是按会话 ID 建子目录的存储类别：

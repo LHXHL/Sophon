@@ -130,6 +130,29 @@ func TestStopAssetWorkersOnlyStopsMatchingAsset(t *testing.T) {
 	}
 }
 
+func TestPauseAssetWorkersCancelsWithoutMarkingStopped(t *testing.T) {
+	service := &Service{}
+	var firstCancelled, secondCancelled bool
+	first := service.registerWorkerControl("conv-asset-pause", "hypothesis-a", func() {
+		firstCancelled = true
+	})
+	first.bindAsset("project-asset-pause", "asset-a")
+	second := service.registerWorkerControl("conv-asset-pause", "hypothesis-b", func() {
+		secondCancelled = true
+	})
+	second.bindAsset("project-asset-pause", "asset-a")
+	paused := service.PauseAssetWorkers("project-asset-pause", "asset-a")
+	if paused != 2 || !firstCancelled || !secondCancelled {
+		t.Fatalf("应暂停目标资产的 Worker: paused=%d first=%t second=%t", paused, firstCancelled, secondCancelled)
+	}
+	if first.isStopped() || second.isStopped() {
+		t.Fatal("资产切换暂停不应把 Worker 标记为用户停止")
+	}
+	if !first.isPaused() || !second.isPaused() {
+		t.Fatal("资产切换应把 Worker 标记为暂停")
+	}
+}
+
 func TestPausedOrchestrationDoesNotBlockRunningWorker(t *testing.T) {
 	parent, cancel := context.WithCancel(context.Background())
 	cancel()

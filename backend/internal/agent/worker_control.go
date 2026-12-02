@@ -19,6 +19,7 @@ type workerControl struct {
 	mu        sync.Mutex
 	steer     []string
 	stopped   bool
+	paused    bool
 	projectID string
 	assetID   string
 
@@ -27,6 +28,7 @@ type workerControl struct {
 }
 
 var errWorkerStopped = fmt.Errorf("Worker 已被停止")
+var errWorkerPaused = fmt.Errorf("Worker 被资产切换暂停")
 
 func (c *workerControl) addSteer(message string) {
 	if c == nil {
@@ -82,6 +84,28 @@ func (c *workerControl) stop(details ...string) {
 	}
 }
 
+func (c *workerControl) pauseForPreemption() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	if c.stopped {
+		c.mu.Unlock()
+		return
+	}
+	c.paused = true
+	cancel := c.cancel
+	cancelCause := c.cancelCause
+	c.mu.Unlock()
+	if cancelCause != nil {
+		cancelCause(errWorkerPaused)
+		return
+	}
+	if cancel != nil {
+		cancel()
+	}
+}
+
 func (c *workerControl) isStopped() bool {
 	if c == nil {
 		return false
@@ -89,6 +113,15 @@ func (c *workerControl) isStopped() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.stopped
+}
+
+func (c *workerControl) isPaused() bool {
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.paused
 }
 
 func (c *workerControl) stopDetails() (string, string) {
@@ -108,6 +141,7 @@ func (c *workerControl) snapshot() map[string]interface{} {
 	defer c.mu.Unlock()
 	return map[string]interface{}{
 		"stopped":      c.stopped,
+		"paused":       c.paused,
 		"pendingSteer": len(c.steer),
 		"stopReason":   c.stopReason,
 		"stopMessage":  c.stopMessage,
@@ -145,6 +179,31 @@ func (s *Service) StopAssetWorkers(projectID, assetID, reason string) int {
 	s.workerControlMu.Unlock()
 	for _, control := range controls {
 		control.stop("asset_access_blocked", reason)
+	}
+	return len(controls)
+}
+
+func (s *Service) PauseAssetWorkers(projectID, assetID string) int {
+	if s == nil || strings.TrimSpace(assetID) == "" {
+		return 0
+	}
+	s.workerControlMu.Lock()
+	controls := make([]*workerControl, 0)
+	for _, control := range s.workerControls {
+		if control == nil {
+			continue
+		}
+		control.mu.Lock()
+		matches := control.assetID == strings.TrimSpace(assetID) &&
+			(control.projectID == "" || control.projectID == strings.TrimSpace(projectID))
+		control.mu.Unlock()
+		if matches {
+			controls = append(controls, control)
+		}
+	}
+	s.workerControlMu.Unlock()
+	for _, control := range controls {
+		control.pauseForPreemption()
 	}
 	return len(controls)
 }

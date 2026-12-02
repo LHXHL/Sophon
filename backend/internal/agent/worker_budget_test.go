@@ -485,3 +485,25 @@ func TestJobToolValidatesActions(t *testing.T) {
 		}
 	}
 }
+
+func TestWorkerBudgetGuidanceUsesProfileOverrides(t *testing.T) {
+	service := &Service{cfg: config.Config{
+		AgentSubagentMaxToolCalls: 80,
+		AgentSubagentMaxDuration:  1800,
+	}}
+	ctx := execctx.WithSubagent(context.Background(), execctx.SubagentInfo{
+		ID:   "worker-profile-budget",
+		Kind: "worker",
+	})
+	ctx = withWorkerBudgetLimits(ctx, service.cfg, func() {}, 600, 7200)
+	state := workerBudgetFromContext(ctx)
+	if state == nil || state.maxCalls != 600 || state.maxDurationSec != 7200 {
+		t.Fatalf("Profile Worker 预算未生效: %+v", state)
+	}
+	guidance := service.workerBudgetGuidance(ctx)
+	for _, want := range []string{"600 次", "7200 秒"} {
+		if !strings.Contains(guidance, want) {
+			t.Fatalf("Worker 预算提示缺少 %q: %s", want, guidance)
+		}
+	}
+}

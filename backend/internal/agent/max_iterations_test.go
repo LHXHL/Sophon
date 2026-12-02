@@ -33,7 +33,7 @@ func TestFailedRunMessageNeverEmpty(t *testing.T) {
 		errors.New("failed to receive stream chunk: net/http: request canceled"),
 		capture,
 	)
-	for _, want := range []string{"本轮执行中断", "failed to receive stream chunk", "1 次工具调用", "1 次工具结果", "继续"} {
+	for _, want := range []string{"本轮执行中断", "模型流式响应被上游中断", "1 次工具调用", "1 次工具结果", "继续"} {
 		if !strings.Contains(message, want) {
 			t.Fatalf("失败兜底消息缺少 %q: %s", want, message)
 		}
