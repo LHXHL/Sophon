@@ -2,6 +2,7 @@ package database
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"strings"
 	"time"
@@ -458,13 +459,24 @@ func (db *DB) RecordProjectFactVersion(
 	fact ProjectFact,
 	reason string,
 ) error {
+	return recordProjectFactVersionWithExecer(ctx, db, fact, reason)
+}
+
+func recordProjectFactVersionWithExecer(
+	ctx context.Context,
+	execer interface {
+		ExecContext(context.Context, string, ...interface{}) (sql.Result, error)
+	},
+	fact ProjectFact,
+	reason string,
+) error {
 	if strings.TrimSpace(fact.ID) == "" || strings.TrimSpace(fact.ProjectID) == "" {
 		return fmt.Errorf("事实版本参数不合法")
 	}
 	if fact.Version <= 0 {
 		fact.Version = 1
 	}
-	_, err := db.ExecContext(
+	_, err := execer.ExecContext(
 		ctx,
 		`INSERT INTO project_fact_versions (
 			id, project_id, fact_id, version, summary, body, evidence, relation,

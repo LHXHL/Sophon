@@ -13,6 +13,7 @@ import (
 
 	"sophon/internal/database"
 	"sophon/internal/execctx"
+	"sophon/internal/planning"
 
 	"github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/schema"
@@ -88,12 +89,10 @@ func (s *Service) recordContextShadow(ctx context.Context, input contextShadowIn
 	assembly := s.assembleV2Context(ctx, input, directive)
 	degraded := assembly.ProgressDegraded
 	summaryVersion := 0
-	summaryText := ""
 	if summary, summaryErr := s.db.GetConversationSummary(ctx, input.ConversationID); summaryErr != nil {
 		degraded = true
 	} else if summary != nil {
 		summaryVersion = summary.Version
-		summaryText = summary.Summary
 	}
 	toolNames := shadowToolNames(ctx, s.contextAgentTools(ctx))
 	toolSchemaHash := hashContextText(strings.Join(toolNames, "\n"))
@@ -101,15 +100,6 @@ func (s *Service) recordContextShadow(ctx context.Context, input contextShadowIn
 
 	sections := append([]contextShadowSection(nil), assembly.Sections...)
 	sections = append(sections,
-		contextShadowSection{
-			name:       "historical_summary",
-			sourceType: "conversation_summary",
-			sourceIDs:  []string{fmt.Sprintf("summary-v%d", summaryVersion)},
-			content:    summaryText,
-			trust:      "untrusted_data",
-			included:   false,
-			omitted:    "phase1_v2_shadow_excludes_summary_by_default",
-		},
 		contextShadowSection{
 			name:       "incremental_events",
 			sourceType: "runtime_delta",
@@ -277,6 +267,13 @@ func (s *Service) assembleV2Context(
 			s.projectBriefing(ctx, input.ConversationID, input.UserID),
 		)
 		appendUntrusted(
+			"task_memory",
+			"agent_task_memory",
+			"任务工作记忆",
+			[]string{input.ConversationID},
+			s.taskMemoryBriefing(ctx, input.ConversationID, input.UserID),
+		)
+		appendUntrusted(
 			"conversation_batch_briefing",
 			"conversation_batch",
 			"会话批次",
@@ -291,6 +288,33 @@ func (s *Service) assembleV2Context(
 		[]string{agentRoleID},
 		s.taskProfileInstruction(ctx, agentRoleID),
 	)
+	if summary, summaryErr := s.db.GetConversationSummary(ctx, input.ConversationID); summaryErr == nil &&
+		summary != nil &&
+		strings.TrimSpace(summary.Summary) != "" {
+		appendUntrusted(
+			"historical_summary",
+			"conversation_summary",
+			"较早对话结构化摘要",
+			[]string{summary.ThroughMessageID, fmt.Sprintf("summary-v%d", summary.Version)},
+			summary.Summary,
+		)
+	}
+	if projectID != "" {
+		if missionState, stateErr := s.buildMissionState(
+			ctx,
+			projectID,
+			input.UserID,
+			s.orchestrationFor(input.ConversationID),
+		); stateErr == nil && missionState != nil && missionState.Mission.ID != "" {
+			appendUntrusted(
+				"mission_state",
+				"mission_state",
+				"长期任务状态摘要",
+				[]string{missionState.Mission.ID},
+				renderMissionStateBrief(missionState),
+			)
+		}
+	}
 
 	if s.knowledge != nil && strings.TrimSpace(input.UserContent) != "" {
 		if results, err := s.knowledge.Search(ctx, input.UserID, input.UserContent, 3); err == nil &&
@@ -435,7 +459,43 @@ func (s *Service) plannerContextBrief(
 	if projectID == "" {
 		return ""
 	}
-	return s.projectSituationForContext(ctx, projectID, userID, "")
+	state := ""
+	if planning, ok := execctx.PlanningStateFromContext(ctx); ok {
+		scopeKey, _, version := planning.Snapshot()
+		state = fmt.Sprintf(
+			"Planner 规划快照：scope=%s version=%d。写入假设时必须使用该快照版本；发生 planning_conflict 时只重读该 scope 的新增事实和假设，不得重新规划整个项目。\n\n",
+			scopeKey,
+			version,
+		)
+	}
+	assetID := strings.TrimSpace(execctx.AssetID(ctx))
+	scopeKind := planning.ScopeProject
+	if assetID != "" {
+		scopeKind = planning.ScopeAsset
+	}
+	brief, err := NewPlanningBriefBuilder(s).BuildBrief(ctx, planning.BriefRequest{
+		UserID:         userID,
+		ConversationID: conversationID,
+		ProjectID:      projectID,
+		AssetID:        assetID,
+		ScopeKind:      scopeKind,
+	})
+	if err == nil && brief != nil {
+		encoded, marshalErr := json.MarshalIndent(brief, "", "  ")
+		if marshalErr == nil {
+			return state +
+				"Planner PlanningBrief（平台生成的结构化决策上下文）：\n" +
+				string(encoded)
+		}
+		err = marshalErr
+	}
+	log.Printf(
+		"agent: 构建 Planner PlanningBrief 失败，回退文本态势 project=%s asset=%s: %v",
+		projectID,
+		assetID,
+		err,
+	)
+	return state + s.projectSituationForContext(ctx, projectID, userID, "")
 }
 
 func (s *Service) workerContextBrief(

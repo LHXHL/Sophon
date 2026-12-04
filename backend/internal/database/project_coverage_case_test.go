@@ -2,10 +2,53 @@ package database
 
 import (
 	"context"
+	"encoding/json"
 	"path/filepath"
 	"testing"
 	"time"
 )
+
+func TestProjectTestCoverageCaseIdentityIsStableAndExplicit(t *testing.T) {
+	raw := `{"kind":"http","method":"GET","endpoint":"https://case.example/api/getkeys","authContext":"anonymous","parameter":"keys","caseKind":"batch"}`
+	firstKey, firstSpec, err := NormalizeProjectTestCoverage(raw, "keys")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const expectedLegacyKey = "24d10c3f184988798c728a78028f1034d0f430c9aa7b5769b5b3de137d764db5"
+	if firstKey != expectedLegacyKey {
+		t.Fatalf("旧 coverage_spec 的去重 key 发生变化: got=%s want=%s", firstKey, expectedLegacyKey)
+	}
+	normalizedKey, _, err := NormalizeProjectTestCoverage(firstSpec, "keys")
+	if err != nil || normalizedKey != firstKey {
+		t.Fatalf("规范化 coverage_spec 回写后 key 应保持稳定: got=%s want=%s err=%v", normalizedKey, firstKey, err)
+	}
+	secondKey, secondSpec, err := NormalizeProjectTestCoverage(raw, "keys")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if firstKey != secondKey || firstSpec != secondSpec {
+		t.Fatal("相同覆盖身份必须生成稳定结果")
+	}
+	var spec ProjectTestCoverageSpec
+	if err := json.Unmarshal([]byte(firstSpec), &spec); err != nil {
+		t.Fatal(err)
+	}
+	if spec.CaseID == "" || spec.TestCase != "batch" || spec.TestDimension != "keys" {
+		t.Fatalf("覆盖单元缺少显式身份字段: %+v", spec)
+	}
+	other := `{"kind":"http","method":"GET","endpoint":"https://case.example/api/getkeys","authContext":"anonymous","parameter":"ids","caseKind":"batch"}`
+	_, otherSpec, err := NormalizeProjectTestCoverage(other, "keys")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var otherCase ProjectTestCoverageSpec
+	if err := json.Unmarshal([]byte(otherSpec), &otherCase); err != nil {
+		t.Fatal(err)
+	}
+	if spec.CaseID == otherCase.CaseID {
+		t.Fatal("不同 parameter 不得合并为同一 case_id")
+	}
+}
 
 func TestParameterCoverageCaseDoesNotTreatEmptyAsBatch(t *testing.T) {
 	db, err := Open(filepath.Join(t.TempDir(), "coverage-case.db"))

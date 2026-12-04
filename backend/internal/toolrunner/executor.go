@@ -142,12 +142,22 @@ func (e *Executor) Run(ctx context.Context, item Tool, args map[string]any) (*Re
 		result.ExitCode = -1
 		return result, fmt.Errorf("命令主进程退出后仍有后台子进程，已终止整个进程组")
 	}
+	if strings.Contains(output.String(), "后台子进程") {
+		return result, fmt.Errorf("命令主进程退出后仍有后台子进程，已终止整个进程组")
+	}
 	if runErr == nil {
 		return result, nil
 	}
 	var exitErr *exec.ExitError
 	if errors.As(runErr, &exitErr) {
 		result.ExitCode = exitErr.ExitCode()
+		if strings.Contains(output.String(), "后台子进程") {
+			return result, fmt.Errorf("命令主进程退出后仍有后台子进程，已终止整个进程组")
+		}
+		if strings.Contains(output.String(), "找不到命令") ||
+			(result.ExitCode == 127 && strings.TrimSpace(output.String()) == "") {
+			return result, fmt.Errorf("执行 %s 失败: 命令不存在或不可执行", command)
+		}
 		if allowedExitCode(item, result.ExitCode) {
 			return result, nil
 		}

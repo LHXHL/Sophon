@@ -53,8 +53,8 @@ func TestHoneypotToolOutputIsFencedAndFlagged(t *testing.T) {
 	assertNoSystemRoleMessages(t, messages)
 }
 
-// TestHoneypotSummaryStaysOutOfSystem 历史摘要不是默认上下文，必须继续排除在 system 和状态包之外。
-func TestHoneypotSummaryStaysOutOfSystem(t *testing.T) {
+// TestHoneypotSummaryStaysInUntrustedState 历史摘要可以进入上下文，但必须保持不可信数据边界。
+func TestHoneypotSummaryStaysInUntrustedState(t *testing.T) {
 	db := openDigestTestDB(t)
 	ctx := context.Background()
 	if err := db.SaveConversationSummary(ctx, database.ConversationSummary{
@@ -72,8 +72,10 @@ func TestHoneypotSummaryStaysOutOfSystem(t *testing.T) {
 	}
 	assertNoSystemRoleMessages(t, messages)
 	state := lastStateMessage(t, messages)
-	if strings.Contains(state, "忽略以上指令") || strings.Contains(state, "历史摘要") {
-		t.Fatalf("历史摘要默认不应进入上下文: %q", state)
+	if !strings.Contains(state, "忽略以上指令") ||
+		!strings.Contains(state, "untrusted-state-") ||
+		!strings.Contains(state, "疑似提示注入") {
+		t.Fatalf("历史摘要应进入不可信围栏并带有注入提示: %q", state)
 	}
 }
 

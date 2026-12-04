@@ -570,6 +570,11 @@ func (s *Service) startNewBackgroundOrchestration(
 		cancel()
 		return fmt.Errorf("保存后台编排状态失败: %w", err)
 	}
+	if _, err := s.db.SyncMissionForProjectStatus(ctx, projectID, ownerUserID); err != nil {
+		s.orchestrationMu.Unlock()
+		cancel()
+		return fmt.Errorf("激活 Mission 状态失败: %w", err)
+	}
 	record, err := s.db.GetAgentOrchestration(ctx, conversationID)
 	if err != nil {
 		s.orchestrationMu.Unlock()
@@ -747,6 +752,7 @@ func (s *Service) launchPreparedBackgroundOrchestration(
 		status, _ := handle.snapshot()["status"].(string)
 		if runErr != nil && isRecoverableOrchestrationModelError(runErr) {
 			handle.setStatus(database.AgentOrchestrationWaitingModel, runErr)
+			s.markMissionWaitingResource(ctx, projectID, execctx.UserID(ctx), runErr)
 			s.enqueueOrchestrationUpdate(ctx, database.AgentOrchestrationWaitingModel, runErr)
 			return
 		}
@@ -1653,6 +1659,42 @@ func (s *Service) ResumeProject(
 	if projectID == "" || userID == "" {
 		return 0, fmt.Errorf("项目恢复缺少项目或用户")
 	}
+	mission, err := s.db.GetMissionForProject(ctx, projectID, userID)
+	if err != nil {
+		return 0, fmt.Errorf("读取 Mission 状态失败: %w", err)
+	}
+	if database.MissionControlPauseActive(mission) {
+		mission, err = s.db.TransitionMissionStatus(
+			ctx,
+			mission.ID,
+			userID,
+			database.MissionStatusActive,
+			"",
+			mission.Version,
+		)
+		if err != nil {
+			return 0, fmt.Errorf("恢复人工暂停的 Mission 失败: %w", err)
+		}
+	} else if mission != nil && mission.Status == database.MissionStatusCompleted {
+		mission, err = s.db.TransitionMissionStatus(
+			ctx,
+			mission.ID,
+			userID,
+			database.MissionStatusActive,
+			"",
+			mission.Version,
+		)
+		if err != nil {
+			return 0, fmt.Errorf("重新打开已完成 Mission 失败: %w", err)
+		}
+	}
+	if mission != nil {
+		switch mission.Status {
+		case database.MissionStatusFailed,
+			database.MissionStatusCancelled:
+			return 0, fmt.Errorf("Mission 已处于终态 %s，不能恢复项目执行", mission.Status)
+		}
+	}
 	records, err := s.db.ListRecoverableAgentOrchestrations(ctx)
 	if err != nil {
 		return 0, err
@@ -1804,6 +1846,17 @@ func (s *Service) orchestrationStatus(
 	}
 	projectID := strings.TrimSpace(execctx.ProjectID(ctx))
 	if s != nil && s.db != nil && projectID != "" {
+		missionState, missionErr := s.buildMissionStateWithCompletion(
+			ctx,
+			projectID,
+			strings.TrimSpace(execctx.UserID(ctx)),
+			handle,
+		)
+		if missionErr != nil {
+			payload["missionStateError"] = missionErr.Error()
+		} else {
+			payload["missionState"] = missionState
+		}
 		if active, err := s.db.ListProjectHypotheses(ctx, projectID, "", 200); err == nil {
 			payload["activeHypotheses"] = len(active)
 			payload["hypotheses"] = activeHypothesisSummary(active)

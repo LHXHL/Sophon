@@ -25,6 +25,8 @@ type AssetDeleteImpact struct {
 	Findings         int64  `json:"findings"`
 	Tests            int64  `json:"tests"`
 	HTTPProfiles     int64  `json:"httpProfiles"`
+	HTTPObservations int64  `json:"httpObservations"`
+	HTTPFingerprints int64  `json:"httpFingerprints"`
 	GraphNodes       int64  `json:"graphNodes"`
 	CampaignRecords  int64  `json:"campaignRecords"`
 	Conversations    int64  `json:"conversations"`
@@ -47,67 +49,101 @@ type Project struct {
 }
 
 type ProjectFact struct {
-	ID             string    `json:"id"`
-	ProjectID      string    `json:"projectId"`
-	AssetID        string    `json:"assetId"`
-	FactType       string    `json:"factType"`
-	Key            string    `json:"key"`
-	Value          string    `json:"value"`
-	Summary        string    `json:"summary"`
-	Body           string    `json:"body"`
-	Evidence       string    `json:"evidence"`
-	Relation       string    `json:"relation"`
-	Confidence     int       `json:"confidence"`
-	SourceType     string    `json:"sourceType"`
-	SourceID       string    `json:"sourceId"`
-	ValidFrom      time.Time `json:"validFrom"`
-	ValidTo        time.Time `json:"validTo"`
-	SupersededBy   string    `json:"supersededBy"`
-	Importance     int       `json:"importance"`
-	Version        int       `json:"version"`
-	Embedding      []byte    `json:"-"`
-	EmbeddingModel string    `json:"embeddingModel"`
-	LastUsedAt     time.Time `json:"lastUsedAt"`
-	UseCount       int       `json:"useCount"`
-	Tainted        bool      `json:"tainted"`
-	TaintReason    string    `json:"taintReason"`
-	MemoryKind     string    `json:"memoryKind"`
-	Priority       int       `json:"priority"`
-	Pinned         bool      `json:"pinned"`
-	ObservedAt     time.Time `json:"observedAt"`
-	ContradictedBy string    `json:"contradictedBy"`
-	ConflictReason string    `json:"conflictReason"`
-	SubjectType    string    `json:"subjectType"`
-	SubjectKey     string    `json:"subjectKey"`
-	Predicate      string    `json:"predicate"`
-	ObjectType     string    `json:"objectType"`
-	ObjectKey      string    `json:"objectKey"`
-	CreatedAt      time.Time `json:"createdAt"`
-	UpdatedAt      time.Time `json:"updatedAt"`
+	ID              string    `json:"id"`
+	ProjectID       string    `json:"projectId"`
+	AssetID         string    `json:"assetId"`
+	FactType        string    `json:"factType"`
+	Key             string    `json:"key"`
+	Value           string    `json:"value"`
+	Summary         string    `json:"summary"`
+	Body            string    `json:"body"`
+	Evidence        string    `json:"evidence"`
+	Relation        string    `json:"relation"`
+	Confidence      int       `json:"confidence"`
+	SourceType      string    `json:"sourceType"`
+	SourceID        string    `json:"sourceId"`
+	ValidFrom       time.Time `json:"validFrom"`
+	ValidTo         time.Time `json:"validTo"`
+	SupersededBy    string    `json:"supersededBy"`
+	Importance      int       `json:"importance"`
+	Version         int       `json:"version"`
+	Embedding       []byte    `json:"-"`
+	EmbeddingModel  string    `json:"embeddingModel"`
+	LastUsedAt      time.Time `json:"lastUsedAt"`
+	UseCount        int       `json:"useCount"`
+	Tainted         bool      `json:"tainted"`
+	TaintReason     string    `json:"taintReason"`
+	MemoryKind      string    `json:"memoryKind"`
+	Priority        int       `json:"priority"`
+	Pinned          bool      `json:"pinned"`
+	ObservedAt      time.Time `json:"observedAt"`
+	ContradictedBy  string    `json:"contradictedBy"`
+	ConflictReason  string    `json:"conflictReason"`
+	SubjectType     string    `json:"subjectType"`
+	SubjectKey      string    `json:"subjectKey"`
+	Predicate       string    `json:"predicate"`
+	ObjectType      string    `json:"objectType"`
+	ObjectKey       string    `json:"objectKey"`
+	LifecycleStatus string    `json:"lifecycleStatus,omitempty"`
+	CreatedAt       time.Time `json:"createdAt"`
+	UpdatedAt       time.Time `json:"updatedAt"`
 }
 
+const (
+	ProjectFactLifecycleConfirmed   = "confirmed"
+	ProjectFactLifecycleProvisional = "provisional"
+	ProjectFactLifecycleDisputed    = "disputed"
+	ProjectFactLifecycleInvalidated = "invalidated"
+	ProjectFactLifecycleSuperseded  = "superseded"
+)
+
+// ProjectFactLifecycleStatus derives the lifecycle state from durable fact
+// fields so dependency checks do not depend on a mutable presentation status.
+func ProjectFactLifecycleStatus(fact ProjectFact) string {
+	if strings.TrimSpace(fact.SupersededBy) != "" || !fact.ValidTo.IsZero() {
+		return ProjectFactLifecycleSuperseded
+	}
+	if fact.Tainted {
+		return ProjectFactLifecycleInvalidated
+	}
+	if strings.TrimSpace(fact.ContradictedBy) != "" ||
+		strings.TrimSpace(fact.ConflictReason) != "" {
+		return ProjectFactLifecycleDisputed
+	}
+	if strings.TrimSpace(fact.Key) == "" ||
+		strings.TrimSpace(fact.Body) == "" ||
+		strings.TrimSpace(fact.Evidence) == "" ||
+		fact.Confidence < minDependencyFactConfidence {
+		return ProjectFactLifecycleProvisional
+	}
+	return ProjectFactLifecycleConfirmed
+}
+
+const minDependencyFactConfidence = 70
+
 type Asset struct {
-	ID                     string    `json:"id"`
-	ProjectID              string    `json:"projectId"`
-	OwnerUserID            string    `json:"ownerUserId"`
-	Name                   string    `json:"name"`
-	Kind                   string    `json:"kind"`
-	Value                  string    `json:"value"`
-	NormalizedValue        string    `json:"normalizedValue,omitempty"`
-	QualityStatus          string    `json:"qualityStatus,omitempty"`
-	Status                 string    `json:"status"`
-	Source                 string    `json:"source"`
-	Criticality            string    `json:"criticality"`
-	RiskScore              int       `json:"riskScore"`
-	HTTPStatusCode         int       `json:"httpStatusCode"`
-	HTTPTitle              string    `json:"httpTitle"`
-	HTTPBodyLength         int64     `json:"httpBodyLength"`
-	HTTPProbeState         string    `json:"httpProbeState"`
-	HTTPDuplicateOfAssetID string    `json:"httpDuplicateOfAssetId"`
-	HTTPScreenshotState    string    `json:"httpScreenshotState,omitempty"`
-	HTTPScreenshotError    string    `json:"httpScreenshotError,omitempty"`
-	CreatedAt              time.Time `json:"createdAt"`
-	UpdatedAt              time.Time `json:"updatedAt"`
+	ID                     string                    `json:"id"`
+	ProjectID              string                    `json:"projectId"`
+	OwnerUserID            string                    `json:"ownerUserId"`
+	Name                   string                    `json:"name"`
+	Kind                   string                    `json:"kind"`
+	Value                  string                    `json:"value"`
+	NormalizedValue        string                    `json:"normalizedValue,omitempty"`
+	QualityStatus          string                    `json:"qualityStatus,omitempty"`
+	Status                 string                    `json:"status"`
+	Source                 string                    `json:"source"`
+	Criticality            string                    `json:"criticality"`
+	RiskScore              int                       `json:"riskScore"`
+	HTTPStatusCode         int                       `json:"httpStatusCode"`
+	HTTPTitle              string                    `json:"httpTitle"`
+	HTTPBodyLength         int64                     `json:"httpBodyLength"`
+	HTTPProbeState         string                    `json:"httpProbeState"`
+	HTTPDuplicateOfAssetID string                    `json:"httpDuplicateOfAssetId"`
+	HTTPFingerprints       []AssetFingerprintSummary `json:"httpFingerprints,omitempty"`
+	HTTPScreenshotState    string                    `json:"httpScreenshotState,omitempty"`
+	HTTPScreenshotError    string                    `json:"httpScreenshotError,omitempty"`
+	CreatedAt              time.Time                 `json:"createdAt"`
+	UpdatedAt              time.Time                 `json:"updatedAt"`
 }
 
 type Vulnerability struct {
@@ -363,9 +399,12 @@ func (db *DB) DeleteProject(ctx context.Context, id, ownerUserID string) error {
 		`DELETE FROM campaign_endpoints WHERE project_id = ?`,
 		`DELETE FROM campaign_groups WHERE project_id = ?`,
 		`DELETE FROM conversation_batches WHERE project_id = ?`,
+		`DELETE FROM agent_task_memory WHERE project_id = ?`,
 		`DELETE FROM conversations WHERE project_id = ?`,
 		`DELETE FROM vulnerabilities WHERE project_id = ?`,
 		`DELETE FROM project_asset_work WHERE project_id = ?`,
+		`DELETE FROM asset_fingerprints WHERE project_id = ?`,
+		`DELETE FROM http_probe_observations WHERE project_id = ?`,
 		`DELETE FROM asset_http_profiles WHERE project_id = ?`,
 		`DELETE FROM assets WHERE project_id = ?`,
 		`DELETE FROM webshell_connections WHERE project_id = ?`,
@@ -433,10 +472,34 @@ func (db *DB) UpsertProjectFact(ctx context.Context, item ProjectFact) (*Project
 	item.Predicate = strings.TrimSpace(item.Predicate)
 	item.ObjectType = strings.TrimSpace(item.ObjectType)
 	item.ObjectKey = strings.TrimSpace(item.ObjectKey)
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	existingFact, err := scanProjectFact(tx.QueryRowContext(
+		ctx,
+		`SELECT `+projectFactSelectColumns+`
+		 FROM project_facts
+		 WHERE project_id = ? AND asset_id = ? AND key = ?`,
+		item.ProjectID,
+		item.AssetID,
+		item.Key,
+	))
+	if errors.Is(err, sql.ErrNoRows) {
+		existingFact = ProjectFact{}
+	} else if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(existingFact.ID) != "" {
+		if err := recordProjectFactVersionWithExecer(ctx, tx, existingFact, "upsert-project-fact"); err != nil {
+			return nil, fmt.Errorf("保存事实历史版本失败: %w", err)
+		}
+	}
 	var storedID string
 	var storedCreatedAt int64
 	var storedValidFrom int64
-	err := db.QueryRowContext(
+	err = tx.QueryRowContext(
 		ctx,
 		`INSERT INTO project_facts (
 			id, project_id, asset_id, fact_type, key, value, summary, body, evidence, relation,
@@ -520,10 +583,27 @@ func (db *DB) UpsertProjectFact(ctx context.Context, item ProjectFact) (*Project
 	if err != nil {
 		return nil, err
 	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
 	item.ID = storedID
 	item.CreatedAt = time.Unix(storedCreatedAt, 0)
 	item.ValidFrom = time.Unix(storedValidFrom, 0)
-	return &item, nil
+	stored, err := db.GetProjectFactByID(ctx, item.ProjectID, item.ID)
+	if err != nil {
+		return nil, err
+	}
+	if stored.LifecycleStatus != ProjectFactLifecycleConfirmed {
+		if _, err := db.ReblockProjectHypothesesForInvalidDependency(
+			ctx,
+			stored.ProjectID,
+			stored.AssetID,
+			stored.Key,
+		); err != nil {
+			return nil, fmt.Errorf("重新评估失效事实的依赖任务失败: %w", err)
+		}
+	}
+	return stored, nil
 }
 
 const projectFactSelectColumns = `id, project_id, asset_id, fact_type, key, value, summary, body, evidence, relation,
@@ -587,6 +667,7 @@ func scanProjectFact(row projectFactScanner) (ProjectFact, error) {
 	item.ObservedAt = unixTimeOrZero(observedAt)
 	item.CreatedAt = unixTimeOrZero(createdAt)
 	item.UpdatedAt = unixTimeOrZero(updatedAt)
+	item.LifecycleStatus = ProjectFactLifecycleStatus(item)
 	return item, nil
 }
 
@@ -631,17 +712,44 @@ func (db *DB) TouchProjectFact(ctx context.Context, factID string) error {
 
 // SupersedeProjectFact 标记旧记忆失效（valid_to），supersededBy 指向替代记忆。
 func (db *DB) SupersedeProjectFact(ctx context.Context, factID, supersededBy string) error {
-	_, err := db.ExecContext(
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var projectID, assetID, key string
+	if err := tx.QueryRowContext(
+		ctx,
+		`SELECT project_id, asset_id, key FROM project_facts WHERE id = ?`,
+		factID,
+	).Scan(&projectID, &assetID, &key); err != nil {
+		return err
+	}
+	now := time.Now().UTC()
+	if _, err := tx.ExecContext(
 		ctx,
 		`UPDATE project_facts
 		 SET valid_to = ?, superseded_by = ?, updated_at = ?
 		 WHERE id = ?`,
-		time.Now().UTC().Unix(),
+		now.Unix(),
 		supersededBy,
-		time.Now().UTC().Unix(),
+		now.Unix(),
 		factID,
-	)
-	return err
+	); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if _, err := db.ReblockProjectHypothesesForInvalidDependency(
+		ctx,
+		projectID,
+		assetID,
+		key,
+	); err != nil {
+		return fmt.Errorf("重新评估失效事实的依赖任务失败: %w", err)
+	}
+	return nil
 }
 
 func (db *DB) ListProjectFactEmbeddingCandidates(
@@ -953,7 +1061,25 @@ func (db *DB) UpdateProjectFact(ctx context.Context, item ProjectFact) error {
 		item.Summary = item.Value
 	}
 	item.Value = item.Summary
-	result, err := db.ExecContext(
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	existing, err := scanProjectFact(tx.QueryRowContext(
+		ctx,
+		`SELECT `+projectFactSelectColumns+`
+		 FROM project_facts WHERE id = ? AND project_id = ?`,
+		item.ID,
+		item.ProjectID,
+	))
+	if err != nil {
+		return err
+	}
+	if err := recordProjectFactVersionWithExecer(ctx, tx, existing, "update-project-fact"); err != nil {
+		return fmt.Errorf("保存事实历史版本失败: %w", err)
+	}
+	result, err := tx.ExecContext(
 		ctx,
 		`UPDATE project_facts
 		 SET fact_type = ?, value = ?, summary = ?,
@@ -972,6 +1098,7 @@ func (db *DB) UpdateProjectFact(ctx context.Context, item ProjectFact) error {
 				predicate = CASE WHEN ? = '' THEN predicate ELSE ? END,
 				object_type = CASE WHEN ? = '' THEN object_type ELSE ? END,
 				object_key = CASE WHEN ? = '' THEN object_key ELSE ? END,
+				version = version + 1,
 				updated_at = ?
 		 WHERE id = ? AND project_id = ?`,
 		item.FactType,
@@ -1009,7 +1136,47 @@ func (db *DB) UpdateProjectFact(ctx context.Context, item ProjectFact) error {
 		item.ID,
 		item.ProjectID,
 	)
-	return requireAffected(result, err)
+	if err := requireAffected(result, err); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	updated, err := db.GetProjectFactByID(ctx, item.ProjectID, item.ID)
+	if err != nil {
+		return err
+	}
+	if ProjectFactLifecycleStatus(*updated) != ProjectFactLifecycleConfirmed {
+		if _, err := db.ReblockProjectHypothesesForInvalidDependency(
+			ctx,
+			updated.ProjectID,
+			updated.AssetID,
+			updated.Key,
+		); err != nil {
+			return fmt.Errorf("重新评估失效事实的依赖任务失败: %w", err)
+		}
+		return nil
+	}
+	blocked, err := db.ListDependencyBlockedProjectHypotheses(
+		ctx,
+		updated.ProjectID,
+		updated.AssetID,
+		updated.Key,
+	)
+	if err != nil {
+		return err
+	}
+	for _, item := range blocked {
+		if _, err := db.ReleaseProjectHypothesisDependencies(
+			ctx,
+			updated.ProjectID,
+			item.ID,
+			item.IntentID,
+		); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (db *DB) DeleteProjectFact(ctx context.Context, id, projectID string) error {
@@ -1019,13 +1186,13 @@ func (db *DB) DeleteProjectFact(ctx context.Context, id, projectID string) error
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	var key string
+	var key, assetID string
 	if err := tx.QueryRowContext(
 		ctx,
-		`SELECT key FROM project_facts WHERE id = ? AND project_id = ?`,
+		`SELECT key, asset_id FROM project_facts WHERE id = ? AND project_id = ?`,
 		id,
 		projectID,
-	).Scan(&key); err != nil {
+	).Scan(&key, &assetID); err != nil {
 		return err
 	}
 	result, err := tx.ExecContext(
@@ -1066,7 +1233,18 @@ func (db *DB) DeleteProjectFact(ctx context.Context, id, projectID string) error
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if _, err := db.ReblockProjectHypothesesForInvalidDependency(
+		ctx,
+		projectID,
+		assetID,
+		key,
+	); err != nil {
+		return fmt.Errorf("重新评估已删除事实的依赖任务失败: %w", err)
+	}
+	return nil
 }
 
 func (db *DB) CreateAsset(ctx context.Context, item Asset) error {
@@ -1161,7 +1339,13 @@ func (db *DB) ListAssets(ctx context.Context, ownerUserID string) ([]Asset, erro
 		}
 		items = append(items, item)
 	}
-	return items, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if err := db.hydrateAssetFingerprints(ctx, items); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 func (db *DB) ListAssetsPage(
@@ -1228,6 +1412,9 @@ func (db *DB) ListAssetsPage(
 	if err := rows.Err(); err != nil {
 		return nil, 0, err
 	}
+	if err := db.hydrateAssetFingerprints(ctx, items); err != nil {
+		return nil, 0, err
+	}
 	return items, total, nil
 }
 
@@ -1236,10 +1423,16 @@ type AssetFilter struct {
 	ProjectID   string
 	Kind        string
 	Status      string
+	Fingerprint string
 	Search      string
 	Sort        string
 	Limit       int
 	Offset      int
+}
+
+type AssetFingerprintFilterOption struct {
+	Name  string `json:"name"`
+	Count int64  `json:"count"`
 }
 
 func (db *DB) ListAssetsFiltered(
@@ -1263,13 +1456,56 @@ func (db *DB) ListAssetsFiltered(
 		clauses = append(clauses, "LOWER(TRIM(a.status)) = ?")
 		args = append(args, value)
 	}
+	if value := strings.TrimSpace(filter.Fingerprint); value != "" {
+		if value == "__none__" {
+			clauses = append(
+				clauses,
+				`NOT EXISTS (
+					SELECT 1 FROM asset_fingerprints af
+					WHERE af.project_id = a.project_id
+					  AND af.asset_id = a.id
+					  AND af.owner_user_id = a.owner_user_id
+					  AND af.active = 1
+					  AND af.rule_available = 1
+				)`,
+			)
+		} else {
+			clauses = append(
+				clauses,
+				`EXISTS (
+					SELECT 1 FROM asset_fingerprints af
+					WHERE af.project_id = a.project_id
+					  AND af.asset_id = a.id
+					  AND af.owner_user_id = a.owner_user_id
+					  AND af.active = 1
+					  AND af.rule_available = 1
+					  AND LOWER(TRIM(af.fingerprint_name)) = LOWER(?)
+				)`,
+			)
+			args = append(args, value)
+		}
+	}
 	if value := strings.TrimSpace(filter.Search); value != "" {
 		pattern := "%" + escapeLikePattern(value) + "%"
 		clauses = append(
 			clauses,
-			`(a.name LIKE ? ESCAPE '\' OR a.value LIKE ? ESCAPE '\' OR a.kind LIKE ? ESCAPE '\')`,
+			`(
+				a.name LIKE ? ESCAPE '\'
+				OR a.value LIKE ? ESCAPE '\'
+				OR a.kind LIKE ? ESCAPE '\'
+				OR COALESCE(p.title, '') LIKE ? ESCAPE '\'
+				OR EXISTS (
+					SELECT 1 FROM asset_fingerprints af
+					WHERE af.project_id = a.project_id
+					  AND af.asset_id = a.id
+					  AND af.owner_user_id = a.owner_user_id
+					  AND af.active = 1
+					  AND af.rule_available = 1
+					  AND af.fingerprint_name LIKE ? ESCAPE '\'
+				)
+			)`,
 		)
-		args = append(args, pattern, pattern, pattern)
+		args = append(args, pattern, pattern, pattern, pattern, pattern)
 	}
 	where := " WHERE " + strings.Join(clauses, " AND ")
 	rows, err := db.QueryContext(
@@ -1376,7 +1612,60 @@ func (db *DB) ListAssetsFiltered(
 	if end > total {
 		end = total
 	}
-	return items[offset:end], total, nil
+	page := items[offset:end]
+	if err := db.hydrateAssetFingerprints(ctx, page); err != nil {
+		return nil, 0, err
+	}
+	return page, total, nil
+}
+
+func (db *DB) ListAssetFingerprintOptions(
+	ctx context.Context,
+	ownerUserID string,
+	projectID string,
+) ([]AssetFingerprintFilterOption, error) {
+	ownerUserID = strings.TrimSpace(ownerUserID)
+	if ownerUserID == "" {
+		return nil, fmt.Errorf("用户不能为空")
+	}
+	clauses := []string{
+		"a.owner_user_id = ?",
+		"LOWER(TRIM(a.kind)) IN ('domain', 'ip', 'url', 'host', 'source')",
+		"af.active = 1",
+		"af.rule_available = 1",
+	}
+	args := []interface{}{ownerUserID}
+	if value := strings.TrimSpace(projectID); value != "" {
+		clauses = append(clauses, "a.project_id = ?")
+		args = append(args, value)
+	}
+	rows, err := db.QueryContext(
+		ctx,
+		`SELECT af.fingerprint_name, COUNT(*)
+		 FROM asset_fingerprints af
+		 JOIN assets a
+		   ON a.project_id = af.project_id
+		  AND a.id = af.asset_id
+		  AND a.owner_user_id = af.owner_user_id
+		 WHERE `+strings.Join(clauses, " AND ")+`
+		 GROUP BY af.fingerprint_name
+		 ORDER BY COUNT(*) DESC, af.fingerprint_name ASC
+		 LIMIT 500`,
+		args...,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := make([]AssetFingerprintFilterOption, 0)
+	for rows.Next() {
+		var item AssetFingerprintFilterOption
+		if err := rows.Scan(&item.Name, &item.Count); err != nil {
+			return nil, err
+		}
+		items = append(items, item)
+	}
+	return items, rows.Err()
 }
 
 func assetCriticalityRank(value string) int {
@@ -1598,6 +1887,16 @@ func assetDeleteImpact(
 		{
 			target: &impact.HTTPProfiles,
 			query:  `SELECT COUNT(*) FROM asset_http_profiles WHERE project_id = ? AND asset_id = ?`,
+			args:   []interface{}{projectID, assetID},
+		},
+		{
+			target: &impact.HTTPObservations,
+			query:  `SELECT COUNT(*) FROM http_probe_observations WHERE project_id = ? AND asset_id = ?`,
+			args:   []interface{}{projectID, assetID},
+		},
+		{
+			target: &impact.HTTPFingerprints,
+			query:  `SELECT COUNT(*) FROM asset_fingerprints WHERE project_id = ? AND asset_id = ?`,
 			args:   []interface{}{projectID, assetID},
 		},
 		{
@@ -1979,7 +2278,34 @@ func deleteAssetOwnedData(
 	if err := deleteRowsByIDs(ctx, tx, "project_graph_nodes", "id", nodeIDs); err != nil {
 		return err
 	}
+	if len(testResultIDs) > 0 {
+		if _, err := tx.ExecContext(
+			ctx,
+			`DELETE FROM agent_task_memory
+			 WHERE project_id = ? AND task_type = 'worker'
+			   AND task_key IN (`+placeholders(len(testResultIDs))+`)`,
+			buildIDArgs([]interface{}{projectID}, workerTaskKeys(testResultIDs))...,
+		); err != nil {
+			return err
+		}
+	}
 	if err := deleteRowsByIDs(ctx, tx, "vulnerabilities", "id", vulnerabilityIDs); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(
+		ctx,
+		`DELETE FROM asset_fingerprints WHERE project_id = ? AND asset_id = ?`,
+		projectID,
+		assetID,
+	); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(
+		ctx,
+		`DELETE FROM http_probe_observations WHERE project_id = ? AND asset_id = ?`,
+		projectID,
+		assetID,
+	); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(
@@ -2175,6 +2501,22 @@ func (db *DB) UpdateAsset(ctx context.Context, item Asset) error {
 		!strings.EqualFold(strings.TrimSpace(oldKind), strings.TrimSpace(item.Kind)) ||
 		!strings.EqualFold(strings.TrimSpace(oldValue), strings.TrimSpace(item.Value)) ||
 		!strings.EqualFold(strings.TrimSpace(oldStatus), strings.TrimSpace(item.Status)) {
+		if _, err := tx.ExecContext(
+			ctx,
+			`DELETE FROM asset_fingerprints WHERE project_id = ? AND asset_id = ?`,
+			oldProjectID,
+			item.ID,
+		); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(
+			ctx,
+			`DELETE FROM http_probe_observations WHERE project_id = ? AND asset_id = ?`,
+			oldProjectID,
+			item.ID,
+		); err != nil {
+			return err
+		}
 		if oldProjectID != item.ProjectID {
 			if _, err := tx.ExecContext(
 				ctx,

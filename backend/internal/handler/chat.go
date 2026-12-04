@@ -17,6 +17,7 @@ import (
 	"time"
 
 	agentpkg "sophon/internal/agent"
+	agentrolepkg "sophon/internal/agentrole"
 	"sophon/internal/database"
 	"sophon/internal/middleware"
 	storagepkg "sophon/internal/storage"
@@ -33,6 +34,7 @@ type ChatHandler struct {
 	uploadsDir string
 	storage    *storagepkg.Service
 	campaigns  *CampaignScheduler
+	agentRoles *agentrolepkg.Registry
 
 	campaignStarter func(campaignID, userID string) error
 }
@@ -113,6 +115,20 @@ func NewChatHandler(
 	handler.campaigns = NewCampaignScheduler(db, handler)
 	handler.campaignStarter = handler.campaigns.Start
 	return handler
+}
+
+func (h *ChatHandler) SetAgentRoleRegistry(registry *agentrolepkg.Registry) {
+	if h == nil {
+		return
+	}
+	h.agentRoles = registry
+}
+
+func (h *ChatHandler) getAgentRole(ctx context.Context, id string) (*database.AgentRole, error) {
+	if h != nil && h.agentRoles != nil {
+		return h.agentRoles.Get(ctx, id)
+	}
+	return h.db.GetAgentRole(ctx, id)
 }
 
 func (h *ChatHandler) CreateConversation(c *gin.Context) {
@@ -2173,7 +2189,7 @@ func (h *ChatHandler) resolveRoleID(ctx context.Context, roleID string) (string,
 	if roleID == "" {
 		return "", true
 	}
-	role, err := h.db.GetAgentRole(ctx, roleID)
+	role, err := h.getAgentRole(ctx, roleID)
 	if err != nil || !role.Enabled {
 		return "", false
 	}
@@ -2185,7 +2201,7 @@ func (h *ChatHandler) resolveTaskProfileID(ctx context.Context, roleID string) (
 	if roleID == "" {
 		return "", true
 	}
-	role, err := h.db.GetAgentRole(ctx, roleID)
+	role, err := h.getAgentRole(ctx, roleID)
 	if err != nil || !role.Enabled {
 		return "", false
 	}
@@ -2205,7 +2221,7 @@ func (h *ChatHandler) applyConversationRole(
 		return nil
 	}
 	if currentID := strings.TrimSpace(conversation.AgentRoleID); currentID != "" {
-		if currentRole, err := h.db.GetAgentRole(ctx, currentID); err == nil {
+		if currentRole, err := h.getAgentRole(ctx, currentID); err == nil {
 			if _, isSystem := agentpkg.SystemAgentDefinitionForRole(*currentRole); isSystem {
 				requestedID := strings.TrimSpace(*roleID)
 				if requestedID == "" || requestedID == currentID {

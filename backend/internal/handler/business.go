@@ -284,6 +284,23 @@ func (h *BusinessHandler) CreateProject(c *gin.Context) {
 		internalError(c, "create_project_failed", "创建项目失败")
 		return
 	}
+	if mission, err := h.db.EnsureMissionForProject(c.Request.Context(), item.ID, user.ID); err != nil {
+		log.Printf("create project mission failed: project=%s err=%v", item.ID, err)
+	} else if mission != nil {
+		if _, eventErr := h.db.AppendMissionEvent(c.Request.Context(), database.MissionEvent{
+			MissionID:     mission.ID,
+			Kind:          "mission.created",
+			AggregateType: "project",
+			AggregateID:   item.ID,
+			Payload: map[string]interface{}{
+				"status": mission.Status,
+			},
+			DedupeKey:   "mission.created:" + mission.ID,
+			ProcessedAt: time.Now().UTC(),
+		}); eventErr != nil {
+			log.Printf("create mission event failed: mission=%s err=%v", mission.ID, eventErr)
+		}
+	}
 	// 把「资产范围」中的域名/IP/CIDR 同步成可执行资产，Policy Engine 只认 assets 表。
 	if _, err := h.db.SyncProjectScopeAssets(c.Request.Context(), item.ID, user.ID, item.Scope); err != nil {
 		log.Printf("sync project scope assets failed: project=%s err=%v", item.ID, err)
@@ -451,6 +468,32 @@ func (h *BusinessHandler) UpdateProject(c *gin.Context) {
 	}
 	h.requestAssetHTTPTriage(c.Request.Context(), user.ID, item.ID)
 	var controlErrors []error
+	if mission, err := h.db.SyncMissionForProjectStatus(c.Request.Context(), item.ID, user.ID); err != nil {
+		controlErrors = append(controlErrors, fmt.Errorf("同步 Mission 状态: %w", err))
+	} else if mission != nil {
+		if _, eventErr := h.db.AppendMissionEvent(c.Request.Context(), database.MissionEvent{
+			MissionID:     mission.ID,
+			Kind:          "mission.project_status_synced",
+			AggregateType: "project",
+			AggregateID:   item.ID,
+			Payload: map[string]interface{}{
+				"projectStatus": item.Status,
+				"missionStatus": mission.Status,
+			},
+			DedupeKey: fmt.Sprintf(
+				"mission.project_status:%s:%s:%d",
+				mission.ID,
+				mission.Status,
+				mission.Version,
+			),
+			ProcessedAt: time.Now().UTC(),
+		}); eventErr != nil {
+			controlErrors = append(
+				controlErrors,
+				fmt.Errorf("写入 Mission 项目状态事件: %w", eventErr),
+			)
+		}
+	}
 	if status != "active" {
 		conversations, err := h.db.ListProjectConversations(c.Request.Context(), item.ID, user.ID)
 		if err != nil {
@@ -825,6 +868,7 @@ func (h *BusinessHandler) ListAssets(c *gin.Context) {
 				ProjectID:   strings.TrimSpace(c.Query("projectId")),
 				Kind:        strings.TrimSpace(c.Query("kind")),
 				Status:      strings.TrimSpace(c.Query("status")),
+				Fingerprint: strings.TrimSpace(c.Query("fingerprint")),
 				Search:      strings.TrimSpace(c.Query("search")),
 				Sort:        strings.TrimSpace(c.Query("sort")),
 				Limit:       limit,
@@ -851,8 +895,26 @@ func (h *BusinessHandler) ListAssets(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"items": items})
 }
 
+func (h *BusinessHandler) ListAssetFingerprintOptions(c *gin.Context) {
+	user := middleware.UserFromContext(c)
+	if user == nil {
+		unauthorized(c)
+		return
+	}
+	items, err := h.db.ListAssetFingerprintOptions(
+		c.Request.Context(),
+		user.ID,
+		strings.TrimSpace(c.Query("projectId")),
+	)
+	if err != nil {
+		internalError(c, "list_asset_fingerprint_options_failed", "读取资产指纹选项失败")
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"items": items})
+}
+
 func hasAssetQuery(c *gin.Context) bool {
-	for _, key := range []string{"limit", "projectId", "kind", "status", "search"} {
+	for _, key := range []string{"limit", "projectId", "kind", "status", "fingerprint", "search"} {
 		if strings.TrimSpace(c.Query(key)) != "" {
 			return true
 		}

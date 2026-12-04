@@ -39,7 +39,12 @@ type ProjectHandler struct {
 	storage              *storagepkg.Service
 	jobs                 conversationJobCanceller
 	assetAgentController assetAgentController
+	missionState         projectMissionStateReader
 	draftManager         VulnerabilityDraftManager
+}
+
+type projectMissionStateReader interface {
+	ProjectMissionState(context.Context, string, string) (*agentpkg.MissionStateView, error)
 }
 
 type VulnerabilityDraftManager interface {
@@ -67,6 +72,9 @@ func NewProjectHandler(
 	}
 	if controller, ok := jobs.(assetAgentController); ok {
 		handler.assetAgentController = controller
+	}
+	if reader, ok := jobs.(projectMissionStateReader); ok {
+		handler.missionState = reader
 	}
 	return handler
 }

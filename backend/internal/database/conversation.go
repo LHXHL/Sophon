@@ -602,6 +602,15 @@ func (db *DB) DeleteConversations(
 	); err != nil {
 		return 0, err
 	}
+	if _, err := tx.ExecContext(
+		ctx,
+		`DELETE FROM agent_task_memory
+		 WHERE conversation_id IN (`+placeholders(len(ids))+`)
+		   AND task_type = 'main'`,
+		buildIDArgs(nil, ids)...,
+	); err != nil {
+		return 0, err
+	}
 
 	deleted := 0
 	for _, id := range ids {

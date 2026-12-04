@@ -42,6 +42,9 @@ func TestRoutePermissionForAttachments(t *testing.T) {
 		{http.MethodPut, "/api/zhizi/conversations/conversation-1", "zhizi:execute"},
 		{http.MethodPut, "/api/auth/profile", PermissionExempt},
 		{http.MethodGet, "/api/projects/project-1", "project:read"},
+		{http.MethodGet, "/api/projects/project-1/mission", "project:read"},
+		{http.MethodGet, "/api/projects/project-1/mission/events", "project:read"},
+		{http.MethodGet, "/api/projects/project-1/task-memory", "project:read"},
 		{http.MethodGet, "/api/settings/ai", "settings:read"},
 		{http.MethodPut, "/api/settings/ai", "settings:write"},
 		{http.MethodGet, "/api/settings/llm/keys", "settings:read"},
@@ -70,6 +73,11 @@ func TestRoutePermissionForAttachments(t *testing.T) {
 		{http.MethodGet, "/api/workspace/download", "settings:read"},
 		{http.MethodDelete, "/api/workspace/delete", "settings:write"},
 		{http.MethodPost, "/api/workspace/batch-delete", "settings:write"},
+		{http.MethodGet, "/api/fingerprints", "asset:read"},
+		{http.MethodPost, "/api/fingerprints", "asset:write"},
+		{http.MethodPut, "/api/fingerprints/Fortinet", "asset:write"},
+		{http.MethodDelete, "/api/fingerprints/Fortinet", "asset:delete"},
+		{http.MethodPost, "/api/fingerprints/rematch", "asset:write"},
 	}
 	for _, item := range cases {
 		if got := RoutePermission(item.method, item.path); got != item.want {

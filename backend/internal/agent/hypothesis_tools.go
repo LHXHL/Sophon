@@ -43,6 +43,79 @@ type hypothesisInput struct {
 	CoverageSpec     json.RawMessage `json:"coverage_spec"`
 }
 
+type hypothesisBatchItemResult struct {
+	Index        int    `json:"index"`
+	Status       string `json:"status"`
+	Duplicate    bool   `json:"duplicate,omitempty"`
+	HypothesisID string `json:"hypothesis_id,omitempty"`
+	IntentID     string `json:"intent_id,omitempty"`
+	CurrentState string `json:"current_state,omitempty"`
+	Reason       string `json:"reason,omitempty"`
+}
+
+type hypothesisBatchResult struct {
+	Code           string                      `json:"code"`
+	CurrentVersion int                         `json:"current_version"`
+	Committed      int                         `json:"committed"`
+	NotAttempted   int                         `json:"not_attempted"`
+	Uncertain      int                         `json:"uncertain"`
+	Message        string                      `json:"message"`
+	Results        []hypothesisBatchItemResult `json:"results"`
+}
+
+func newHypothesisBatchResults(count int) []hypothesisBatchItemResult {
+	results := make([]hypothesisBatchItemResult, count)
+	for index := range results {
+		results[index] = hypothesisBatchItemResult{
+			Index:  index,
+			Status: "not_attempted",
+			Reason: "尚未处理",
+		}
+	}
+	return results
+}
+
+func markHypothesisBatchNotAttempted(
+	results []hypothesisBatchItemResult,
+	index int,
+	reason string,
+) {
+	if index < 0 || index >= len(results) {
+		return
+	}
+	results[index].Status = "not_attempted"
+	results[index].Reason = strings.TrimSpace(reason)
+}
+
+func markHypothesisBatchUncertain(
+	results []hypothesisBatchItemResult,
+	index int,
+	reason string,
+) {
+	if index < 0 || index >= len(results) {
+		return
+	}
+	results[index].Status = "uncertain"
+	results[index].Reason = strings.TrimSpace(reason)
+}
+
+func markHypothesisBatchCommitted(
+	results []hypothesisBatchItemResult,
+	index int,
+	hypothesis database.ProjectTestResult,
+	duplicate bool,
+) {
+	if index < 0 || index >= len(results) {
+		return
+	}
+	results[index].Status = "committed"
+	results[index].Duplicate = duplicate
+	results[index].HypothesisID = hypothesis.ID
+	results[index].IntentID = hypothesis.IntentID
+	results[index].CurrentState = hypothesis.Status
+	results[index].Reason = ""
+}
+
 var highRiskUploadEntryAliases = []struct {
 	name    string
 	markers []string
@@ -63,10 +136,10 @@ var uploadEvidenceLocatorPattern = regexp.MustCompile(
 func (s *Service) planHypothesesTool() tool.BaseTool {
 	return &jsonTool{
 		name: "project_plan_hypotheses",
-		desc: "批量规划结构化安全测试假设。每个假设包含资产、测试维度、技术、依据、预期证据和优先级。源码/二进制任务必须使用 analysis_phase（inventory/mapping/analysis/verification），首批只能有 inventory；后续阶段用 requires 声明依赖的 Fact key，未满足时进入 blocked，由 Fact 写入自动解锁。",
+		desc: "批量规划结构化安全测试假设。每个假设包含资产、测试维度、技术、依据、预期证据和优先级。源码/二进制任务必须使用 analysis_phase（inventory/mapping/analysis/verification），首批只能有 inventory；后续阶段用 requires 声明依赖的 Fact key，未满足时进入 blocked，由有效 confirmed Fact 自动解锁。requires/produces 必须形成同作用域无环 DAG，且每个 Fact key 只能有一个生产任务。写入受规划租约、快照版本和同级去重保护；返回逐项 committed/not_attempted/uncertain 结果。",
 		params: map[string]*schema.ParameterInfo{
 			"hypotheses_json": stringParam(
-				`JSON 数组，单次最多 4 个。源码/二进制示例：[{"dimension":"JAR 解包与框架/依赖/配置清单","technique":"artifact_inventory","analysis_phase":"inventory","produces":["infra/artifact/inventory","infra/dependency/inventory","infra/config/inventory"],"rationale":"先建立审计对象模型","expected_evidence":"包结构、依赖和配置清单","priority":95},{"dimension":"Controller 路由与鉴权映射","technique":"route_auth_mapping","analysis_phase":"mapping","requires":["infra/artifact/inventory","infra/dependency/inventory"],"produces":["business/route/inventory","auth/components"],"rationale":"基于 Inventory 再做入口映射","expected_evidence":"路由表、鉴权规则和匿名入口","priority":90}]；未满足 requires 的假设会保持 blocked。parent_ids 只表示来源关系，不表示依赖。Web 渗透仍可使用 coverage_spec 区分 empty/single/batch/bounded_enumeration。`,
+				`JSON 数组，单次最多 4 个。源码/二进制示例：[{"dimension":"JAR 解包与框架/依赖/配置清单","technique":"artifact_inventory","analysis_phase":"inventory","produces":["infra/artifact/inventory","infra/dependency/inventory","infra/config/inventory"],"rationale":"先建立审计对象模型","expected_evidence":"包结构、依赖和配置清单","priority":95},{"dimension":"Controller 路由与鉴权映射","technique":"route_auth_mapping","analysis_phase":"mapping","requires":["infra/artifact/inventory","infra/dependency/inventory"],"produces":["business/route/inventory","auth/components"],"rationale":"基于 Inventory 再做入口映射","expected_evidence":"路由表、鉴权规则和匿名入口","priority":90}]；未满足 requires 的假设会保持 blocked。parent_ids 只表示来源关系，不表示依赖。coverage_spec 应写 endpoint、method、parameter、test_case、test_dimension；服务端生成稳定 case_id。`,
 				true,
 			),
 		},
@@ -90,6 +163,7 @@ func (s *Service) planHypothesesTool() tool.BaseTool {
 			if len(inputs) == 0 || len(inputs) > maxHypothesesPerPlan {
 				return "", fmt.Errorf("单次必须规划 1-%d 个假设", maxHypothesesPerPlan)
 			}
+			results := newHypothesisBatchResults(len(inputs))
 			maxHypotheses := s.configSnapshot().AgentMaxHypotheses
 			total, err := s.db.CountProjectHypotheses(ctx, projectID)
 			if err != nil {
@@ -97,13 +171,25 @@ func (s *Service) planHypothesesTool() tool.BaseTool {
 			}
 			if maxHypotheses > 0 {
 				if total >= maxHypotheses {
-					return fmt.Sprintf(
-						"活跃假设已达到上限 %d。不要再新增假设；请直接执行并用 project_record_fact 写回事实，"+
-							"用 project_record_test 写回 tested_clean/blocked/suspicious/confirmed 测试结果。",
-						maxHypotheses,
+					reason := fmt.Sprintf("活跃假设已达到上限 %d", maxHypotheses)
+					for index := range results {
+						markHypothesisBatchNotAttempted(results, index, reason)
+					}
+					return encodeHypothesisBatchToolResult(
+						"hypothesis_batch_result",
+						0,
+						reason+"。不要再新增假设；请使用 project_record_fact 和 project_record_test 写回事实与测试结果。",
+						results,
 					), nil
 				}
 				if remaining := maxHypotheses - total; remaining < len(inputs) {
+					for index := remaining; index < len(inputs); index++ {
+						markHypothesisBatchNotAttempted(
+							results,
+							index,
+							fmt.Sprintf("活跃假设容量只剩 %d 个", remaining),
+						)
+					}
 					inputs = inputs[:remaining]
 				}
 			}
@@ -119,6 +205,7 @@ func (s *Service) planHypothesesTool() tool.BaseTool {
 			if err != nil {
 				return "", fmt.Errorf("读取现有假设失败: %w", err)
 			}
+			registry := NewPlanningRegistry(s)
 			plannedDimensions := make([]hypothesisDimensionRef, 0, len(activeHypotheses))
 			auditInventoryPlanned := map[string]bool{}
 			for _, item := range activeHypotheses {
@@ -136,18 +223,26 @@ func (s *Service) planHypothesesTool() tool.BaseTool {
 					})
 				}
 			}
-			for _, input := range inputs {
+			for index, input := range inputs {
 				scopeAssetID := currentAssetID(ctx)
 				if scopeAssetID != "" &&
 					strings.TrimSpace(input.AssetID) != "" &&
 					!strings.EqualFold(strings.TrimSpace(input.AssetID), scopeAssetID) {
-					return "", fmt.Errorf("当前资产焦点只允许规划资产 %s 的假设", scopeAssetID)
+					skipped++
+					markHypothesisBatchNotAttempted(
+						results,
+						index,
+						fmt.Sprintf("当前资产焦点只允许规划资产 %s 的假设", scopeAssetID),
+					)
+					continue
 				}
 				assetID := firstNonEmpty(input.AssetID, currentAssetID(ctx))
 				if assetID != "" {
 					assetID, err = s.validateProjectAsset(ctx, projectID, userID, assetID)
 					if err != nil {
-						return "", err
+						skipped++
+						markHypothesisBatchNotAttempted(results, index, err.Error())
+						continue
 					}
 					blocked, blockedErr := s.db.ProjectAssetWorkBlocked(ctx, projectID, assetID)
 					if blockedErr != nil {
@@ -155,10 +250,17 @@ func (s *Service) planHypothesesTool() tool.BaseTool {
 					}
 					if blocked {
 						skipped++
+						markHypothesisBatchNotAttempted(results, index, "资产当前被阻断，不能规划新假设")
 						continue
 					}
 				} else if !assetlessSourceAudit {
-					return "", fmt.Errorf("asset_id 不能为空；只有源码/App 任务或存在上传附件时才能创建项目级审计假设")
+					skipped++
+					markHypothesisBatchNotAttempted(
+						results,
+						index,
+						"asset_id 不能为空；只有源码/App 任务或存在上传附件时才能创建项目级审计假设",
+					)
+					continue
 				}
 				profile := s.resolveWorkProfile("", "", "")
 				if assetID != "" {
@@ -190,17 +292,21 @@ func (s *Service) planHypothesesTool() tool.BaseTool {
 					input.Produces,
 				)
 				if dependencyErr != nil {
-					return "", dependencyErr
+					skipped++
+					markHypothesisBatchNotAttempted(results, index, dependencyErr.Error())
+					continue
 				}
 				if isAuditWorkProfile(profile) {
 					if !dependencyDecision.InventoryReady &&
 						dependencyDecision.Phase != "inventory" {
 						skipped++
+						markHypothesisBatchNotAttempted(results, index, "审计 Inventory 尚未完成")
 						continue
 					}
 					if dependencyDecision.Phase == "inventory" &&
 						auditInventoryPlanned[assetID] {
 						skipped++
+						markHypothesisBatchNotAttempted(results, index, "当前资产已存在 Inventory 假设")
 						continue
 					}
 				}
@@ -211,17 +317,21 @@ func (s *Service) planHypothesesTool() tool.BaseTool {
 					input.ParentIDs,
 				)
 				if err != nil {
-					return "", err
+					skipped++
+					markHypothesisBatchNotAttempted(results, index, err.Error())
+					continue
 				}
 				dimension := truncateProjectText(input.Dimension, projectToolShortText)
 				technique := truncateProjectText(input.Technique, projectToolShortText)
 				if dimension == "" {
 					skipped++
+					markHypothesisBatchNotAttempted(results, index, "dimension 不能为空")
 					continue
 				}
 				if isConvergenceOnlyDimension(dimension) {
 					skipped++
 					convergenceSkipped = true
+					markHypothesisBatchNotAttempted(results, index, "已拦截收敛写回型重复意图")
 					continue
 				}
 				coverageKey, coverageSpec, err := database.NormalizeProjectTestCoverage(
@@ -229,22 +339,28 @@ func (s *Service) planHypothesesTool() tool.BaseTool {
 					technique,
 				)
 				if err != nil {
-					return "", err
+					skipped++
+					markHypothesisBatchNotAttempted(results, index, err.Error())
+					continue
 				}
 				if coverageKey != "" && plannedCoverageKeyExists(plannedDimensions, assetID, coverageKey) {
 					skipped++
+					markHypothesisBatchNotAttempted(results, index, "相同 coverage case 已存在")
 					continue
 				}
 				if coverageKey == "" && overlappingHypothesisIndex(plannedDimensions, assetID, dimension) >= 0 {
 					skipped++
+					markHypothesisBatchNotAttempted(results, index, "已有相同测试维度的假设")
 					continue
 				}
 				entries := highRiskUploadEntries(dimension + "\n" + technique + "\n" + input.Rationale)
 				if len(entries) > 1 {
-					return "", fmt.Errorf(
+					skipped++
+					markHypothesisBatchNotAttempted(results, index, fmt.Sprintf(
 						"上传假设包含多个高风险入口（%s）。必须为每个入口单独建立假设，分别验证鉴权、文件名、路径、扩展名和落盘影响",
 						strings.Join(entries, "、"),
-					)
+					))
+					continue
 				}
 				priority := input.Priority
 				if priority <= 0 {
@@ -276,7 +392,7 @@ func (s *Service) planHypothesesTool() tool.BaseTool {
 					)
 				}
 				if existingErr == nil && existing != nil {
-					skipped++
+					markHypothesisBatchCommitted(results, index, *existing, true)
 					continue
 				} else if existingErr != nil && !errors.Is(existingErr, sql.ErrNoRows) {
 					return "", fmt.Errorf("检查已有测试意图失败: %w", existingErr)
@@ -292,10 +408,12 @@ func (s *Service) planHypothesesTool() tool.BaseTool {
 				}
 				if limitMessage != "" {
 					budgetMessage = limitMessage
+					markHypothesisBatchNotAttempted(results, index, limitMessage)
 					break
 				}
 				if slots <= 0 {
 					budgetMessage = "当前资产探索预算已耗尽，请停止新增假设并汇总残余方向。"
+					markHypothesisBatchNotAttempted(results, index, budgetMessage)
 					break
 				}
 				now := time.Now().UTC()
@@ -360,6 +478,7 @@ func (s *Service) planHypothesesTool() tool.BaseTool {
 					Produces:             dependencyDecision.Produces,
 					Priority:             priority,
 					Required:             required,
+					RequiredSpecified:    true,
 					CreatedAt:            now,
 				}
 				applyWorkProfileToHypothesis(&hypothesis, profile)
@@ -371,10 +490,105 @@ func (s *Service) planHypothesesTool() tool.BaseTool {
 				); err != nil {
 					return "", err
 				}
-				savedHypothesis, err := s.db.CreateProjectIntentWithHypothesis(ctx, intentNode, edges, hypothesis)
-				if err != nil {
-					return "", fmt.Errorf("写入测试假设失败: %w", err)
+				dedupeKey := database.ProjectHypothesisDedupeKey(
+					projectID,
+					assetID,
+					dimension,
+					technique,
+					coverageKey,
+					dependencyDecision.Phase,
+				)
+				preparedRequest := PreparedDirectionRequest{
+					ProjectID: projectID,
+					Direction: PreparedDirection{
+						AssetID:    assetID,
+						IntentNode: intentNode,
+						Edges:      edges,
+						Hypothesis: hypothesis,
+						DedupeKey:  dedupeKey,
+					},
 				}
+				var planningState *execctx.PlanningState
+				if state, ok := execctx.PlanningStateFromContext(ctx); ok {
+					planningState = state
+					scopeKey, leaseOwner, version := planningState.Snapshot()
+					expectedScope := database.PlanningProjectScope(projectID)
+					if assetID != "" {
+						expectedScope = database.PlanningAssetScope(assetID)
+					}
+					if scopeKey != expectedScope {
+						return "", fmt.Errorf(
+							"规划范围不一致：当前租约 %s，本轮假设范围 %s",
+							scopeKey,
+							expectedScope,
+						)
+					}
+					preparedRequest.ScopeKey = scopeKey
+					preparedRequest.LeaseOwner = leaseOwner
+					preparedRequest.ExpectedVersion = version
+				}
+				guarded, writeErr := registry.CommitPreparedDirection(ctx, preparedRequest)
+				if writeErr != nil {
+					var conflict *database.PlanningVersionConflictError
+					switch {
+					case errors.As(writeErr, &conflict):
+						if planningState != nil {
+							planningState.SetVersion(conflict.Current)
+						}
+						for pending := index; pending < len(results); pending++ {
+							markHypothesisBatchNotAttempted(
+								results,
+								pending,
+								"规划快照已变化，请重新读取后提交",
+							)
+						}
+						return encodeHypothesisBatchToolResult(
+							"planning_state_changed",
+							conflict.Current,
+							"规划快照已变化，请只读取新增事实和假设后重试未写入部分",
+							results,
+						), nil
+					case errors.Is(writeErr, database.ErrPlanningLeaseLost):
+						for pending := index; pending < len(results); pending++ {
+							markHypothesisBatchNotAttempted(
+								results,
+								pending,
+								"规划租约已失效，本轮禁止继续写入",
+							)
+						}
+						return encodeHypothesisBatchToolResult(
+							"planning_lease_lost",
+							preparedRequest.ExpectedVersion,
+							"规划租约已失效，本轮禁止继续写入",
+							results,
+						), nil
+					case errors.Is(writeErr, database.ErrProjectHypothesisDependency):
+						skipped++
+						markHypothesisBatchNotAttempted(results, index, writeErr.Error())
+						continue
+					default:
+						for pending := index + 1; pending < len(results); pending++ {
+							markHypothesisBatchNotAttempted(results, pending, "前序写入结果不确定")
+						}
+						markHypothesisBatchUncertain(results, index, writeErr.Error())
+						return encodeHypothesisBatchToolResult(
+							"hypothesis_batch_uncertain",
+							preparedRequest.ExpectedVersion,
+							"写入结果不确定，请先查询已提交假设，禁止直接重试同批全部输入",
+							results,
+						), nil
+					}
+				}
+				if planningState != nil {
+					planningState.SetVersion(guarded.CurrentVersion)
+				}
+				if guarded.Duplicate {
+					skipped++
+					markHypothesisBatchCommitted(results, index, guarded.Hypothesis, true)
+					continue
+				}
+				savedHypothesis := &guarded.Hypothesis
+				markHypothesisBatchCommitted(results, index, *savedHypothesis, false)
 				if dependencyDecision.Blocked {
 					s.auditAuditDAG(
 						ctx,
@@ -411,6 +625,16 @@ func (s *Service) planHypothesesTool() tool.BaseTool {
 			if planned > 0 {
 				s.syncProjectGraph(ctx, projectID, userID)
 			}
+			if budgetMessage != "" {
+				for index := range results {
+					if results[index].Status == "not_attempted" &&
+						strings.TrimSpace(results[index].Reason) == "尚未处理" {
+						markHypothesisBatchNotAttempted(results, index, budgetMessage)
+					}
+				}
+			}
+			_, notAttemptedCount, uncertainCount := hypothesisBatchCounts(results)
+			skipped = notAttemptedCount + uncertainCount
 			message := fmt.Sprintf("测试假设已规划：写入 %d 个，跳过 %d 个。", planned, skipped)
 			if budgetMessage != "" {
 				message += " " + budgetMessage + "；后续不要继续新增假设。"
@@ -427,9 +651,54 @@ func (s *Service) planHypothesesTool() tool.BaseTool {
 			if handle := s.orchestrationFor(execctx.ConversationID(ctx)); handle != nil {
 				handle.signalWorkers()
 			}
-			return message, nil
+			code := "hypothesis_batch_result"
+			if uncertainCount > 0 {
+				code = "hypothesis_batch_uncertain"
+			}
+			return encodeHypothesisBatchToolResult(
+				code,
+				0,
+				message,
+				results,
+			), nil
 		},
 	}
+}
+
+func encodeHypothesisBatchToolResult(
+	code string,
+	currentVersion int,
+	message string,
+	results []hypothesisBatchItemResult,
+) string {
+	committed, notAttempted, uncertain := hypothesisBatchCounts(results)
+	encoded, _ := json.Marshal(hypothesisBatchResult{
+		Code:           code,
+		CurrentVersion: currentVersion,
+		Committed:      committed,
+		NotAttempted:   notAttempted,
+		Uncertain:      uncertain,
+		Message:        message,
+		Results:        results,
+	})
+	return string(encoded)
+}
+
+func hypothesisBatchCounts(results []hypothesisBatchItemResult) (int, int, int) {
+	committed := 0
+	notAttempted := 0
+	uncertain := 0
+	for _, item := range results {
+		switch item.Status {
+		case "committed":
+			committed++
+		case "uncertain":
+			uncertain++
+		default:
+			notAttempted++
+		}
+	}
+	return committed, notAttempted, uncertain
 }
 
 func isConvergenceOnlyDimension(dimension string) bool {

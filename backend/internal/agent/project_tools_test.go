@@ -229,6 +229,7 @@ func TestNewServiceRegistersProjectTools(t *testing.T) {
 		"project_report_finding",
 		"project_record_test",
 		"project_plan_hypotheses",
+		planningDecisionToolName,
 		"project_start_hypothesis",
 		"project_complete_hypothesis",
 		"project_upsert_entity",

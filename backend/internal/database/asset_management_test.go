@@ -771,6 +771,20 @@ func TestListAssetsFiltered(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("写入 HTTP Profile 失败: %v", err)
 	}
+	observation, err := db.SaveHTTPObservation(ctx, HTTPObservation{
+		ProjectID: "filter-project-a", AssetID: "filter-a-url", OwnerUserID: "user-1",
+		InputURL: "https://example.com", FinalURL: "https://example.com",
+		StatusCode: 200, Title: "Example Login",
+	})
+	if err != nil {
+		t.Fatalf("写入 HTTP Observation 失败: %v", err)
+	}
+	if err := db.UpsertAssetFingerprints(ctx, *observation, []AssetFingerprintMatch{{
+		Name: "Admin-Panel", Category: "web", Priority: 80,
+		RuleVersion: "v1", MatchedFields: []string{"title"},
+	}}); err != nil {
+		t.Fatalf("写入资产指纹失败: %v", err)
+	}
 
 	items, total, err := db.ListAssetsFiltered(ctx, AssetFilter{
 		OwnerUserID: "user-1",
@@ -790,6 +804,55 @@ func TestListAssetsFiltered(t *testing.T) {
 	if item.HTTPStatusCode != 200 || !strings.EqualFold(item.HTTPTitle, "Example Login") ||
 		item.HTTPBodyLength != 32768 || item.HTTPProbeState != "triage_ready" {
 		t.Fatalf("资产列表未关联 HTTP Profile: %+v", item)
+	}
+
+	for _, search := range []string{"Example Login", "Admin-Panel"} {
+		items, total, err = db.ListAssetsFiltered(ctx, AssetFilter{
+			OwnerUserID: "user-1",
+			ProjectID:   "filter-project-a",
+			Search:      search,
+			Limit:       20,
+		})
+		if err != nil {
+			t.Fatalf("按 %s 搜索资产失败: %v", search, err)
+		}
+		if total != 1 || len(items) != 1 || items[0].ID != "filter-a-url" {
+			t.Fatalf("按 %s 搜索资产结果错误: total=%d items=%+v", search, total, items)
+		}
+	}
+
+	items, total, err = db.ListAssetsFiltered(ctx, AssetFilter{
+		OwnerUserID: "user-1",
+		ProjectID:   "filter-project-a",
+		Fingerprint: "Admin-Panel",
+		Limit:       20,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if total != 1 || len(items) != 1 || items[0].ID != "filter-a-url" {
+		t.Fatalf("指定指纹筛选错误: total=%d items=%+v", total, items)
+	}
+
+	items, total, err = db.ListAssetsFiltered(ctx, AssetFilter{
+		OwnerUserID: "user-1",
+		ProjectID:   "filter-project-a",
+		Fingerprint: "__none__",
+		Limit:       20,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if total != 1 || len(items) != 1 || items[0].ID != "filter-a-ip" {
+		t.Fatalf("无指纹筛选错误: total=%d items=%+v", total, items)
+	}
+
+	options, err := db.ListAssetFingerprintOptions(ctx, "user-1", "filter-project-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(options) != 1 || options[0].Name != "Admin-Panel" || options[0].Count != 1 {
+		t.Fatalf("资产指纹筛选项错误: %+v", options)
 	}
 }
 

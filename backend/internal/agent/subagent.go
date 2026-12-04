@@ -25,26 +25,6 @@ import (
 	"github.com/cloudwego/eino/schema"
 )
 
-// pentSubAgentPrompt 是 Sophon 渗透子 Agent 的配置提示词，
-// 去掉了 Claude 运行时相关内容，仅保留渗透测试工程师的角色定义。
-const pentSubAgentPrompt = `你是 Sophon 的 Deep Path 受限子 Agent，负责在一个明确任务范围内完成安全测试、漏洞分析、信息收集和证据验证。
-
-核心职责：
-1. 先理解当前任务、项目目标、授权范围和已有态势，再选择最小必要的工具执行。
-2. 只处理分配给自己的任务或测试假设，不得扩展到无关资产、接口或历史项目。
-3. 每个结论必须绑定工具输出、请求响应、文件位置或可复核证据，并区分已确认、待验证、技术阻断和策略阻断。
-4. 未发现漏洞时写回 tested_clean 和负向证据；发现漏洞时先保存可复现证据，再完成当前任务，不伪造结果。
-5. 不能在子 Agent 中继续派生新的子 Agent，执行深度固定为 1。
-6. Python 模块缺失或 pip 不在 PATH 时，先用 install-python-package 安装依赖，再用 execute-python-script 执行；不得直接放弃或把可安装依赖写成技术阻断。
-
-安全边界：
-- 仅在用户明确授权和当前项目范围内测试。
-- 涉及人工审批的工具必须遵循平台审批流程，不得绕过策略或拦截器。
-- 不访问与任务无关的敏感路径，不批量导出真实个人信息，不使用发现的凭据扩大影响。
-- 工具失败后先分析是否可修复；可修复问题修改参数或命令后重试，不可修复时说明原因并停止该方向。
-
-输出要求：报告已完成动作、关键证据、发现、阻断项和下一步建议，结论清晰、简洁、可复现。`
-
 const (
 	pentToolExecute           = "pent_agent_execute"
 	pentToolPlanHypotheses    = "pent_agent_plan_hypotheses"
@@ -180,8 +160,16 @@ func (r *subAgentRunner) instruction(ctx context.Context) string {
 	// 项目简报与态势包一律转义后放进随机围栏数据区。
 	info, _ := execctx.Subagent(ctx)
 	subAgentPrompt := service.subagentInstructionForKind(ctx, info.Kind)
-	instruction := subAgentPrompt + subagentModeGuidance(ctx) +
-		projectWritebackGuidance + untrustedContextGuidance
+	untrustedPrompt, untrustedErr := service.systemAgentRuntimePrompt(
+		ctx,
+		SystemMainAgentID,
+		"untrusted_context",
+	)
+	if untrustedErr != nil {
+		untrustedPrompt = systemAgentPromptUnavailable(SystemMainAgentID + ".runtime_prompts.untrusted_context")
+	}
+	instruction := subAgentPrompt + service.subagentModeGuidance(ctx) + taskMemoryGuidance +
+		projectWritebackGuidance + "\n\n" + untrustedPrompt
 	if info, ok := execctx.Subagent(ctx); ok && strings.EqualFold(strings.TrimSpace(info.Kind), "worker") {
 		instruction += service.workerBudgetGuidance(ctx)
 	} else if ok && strings.EqualFold(strings.TrimSpace(info.Kind), "planner") {
@@ -194,7 +182,6 @@ func (r *subAgentRunner) instruction(ctx context.Context) string {
 		ctx,
 		SystemMissionPolicyAgentID,
 		SystemMissionPolicyAgentName,
-		missionPolicyAgentPrompt,
 	); strings.TrimSpace(policyPrompt) != "" {
 		instruction += "\n\n" + policyPrompt
 	}
@@ -209,6 +196,9 @@ func (r *subAgentRunner) instruction(ctx context.Context) string {
 	}
 	if briefing := service.projectBriefing(ctx, conversationID, userID); briefing != "" {
 		writeUntrusted(briefing)
+	}
+	if taskMemory := service.taskMemoryBriefing(ctx, conversationID, userID); taskMemory != "" {
+		writeUntrusted(taskMemory)
 	}
 	switch strings.ToLower(strings.TrimSpace(info.Kind)) {
 	case "planner":
@@ -252,17 +242,26 @@ func (s *Service) subagentInstructionForKind(ctx context.Context, kind string) s
 			ctx,
 			SystemDeepPathPlannerID,
 			SystemDeepPathPlannerName,
-			deepPathPlannerAgentPrompt,
 		)
 	case "worker":
 		return s.systemAgentPrompt(
 			ctx,
 			SystemDeepPathWorkerID,
 			SystemDeepPathWorkerName,
-			deepPathWorkerAgentPrompt,
 		)
 	default:
-		return pentSubAgentPrompt
+		if prompt, err := s.systemAgentRuntimePrompt(
+			ctx,
+			SystemDeepPathWorkerID,
+			"generic",
+		); err == nil && strings.TrimSpace(prompt) != "" {
+			return prompt
+		}
+		return s.systemAgentPrompt(
+			ctx,
+			SystemDeepPathWorkerID,
+			SystemDeepPathWorkerName,
+		)
 	}
 }
 
@@ -773,11 +772,23 @@ func (r *subAgentRunner) runWithOptions(
 	if maxIterations <= 0 {
 		maxIterations = unlimitedRunIterations()
 	}
+	ctx = withTaskMemoryIteration(ctx)
+	iterationBudget := newModelIterationBudget(maxIterations)
+	iterationBudget.SetCheckpointHook(func(guardCtx context.Context, call int) error {
+		return service.writeTaskMemoryGuardCheckpoint(
+			guardCtx,
+			fmt.Sprintf("模型迭代达到 %d 轮", call),
+			call,
+		)
+	})
 	instruction := r.instruction(ctx)
 	chatAgent, err := adk.NewChatModelAgent(ctx, &adk.ChatModelAgentConfig{
-		Name:          "pent-sub-agent",
-		Instruction:   instruction,
-		Model:         wrapModelTokenBudget(service.model),
+		Name:        "pent-sub-agent",
+		Instruction: instruction,
+		Model: wrapModelIterationBudget(
+			wrapModelTokenBudget(service.model),
+			iterationBudget,
+		),
 		MaxIterations: maxIterations,
 		ToolsConfig: adk.ToolsConfig{
 			ToolsNodeConfig: compose.ToolsNodeConfig{
@@ -820,21 +831,39 @@ func (r *subAgentRunner) runWithOptions(
 	}
 	if runErr != nil {
 		if runTokenBudgetFromContext(ctx).exceeded() {
-			return capture.finalText(), errRunTokenBudgetExhausted
+			final := capture.finalText()
+			if strings.TrimSpace(final) == "" {
+				final = "子 Agent 因 Token 预算耗尽而停止。"
+			}
+			_ = service.ensureTaskFinalMemory(ctx, database.AgentTaskStatusBlocked, final)
+			return final, errRunTokenBudgetExhausted
 		}
 		if isMaxIterationsError(runErr) {
 			final := maxIterationsResult(capture, maxIterations)
+			_ = service.ensureTaskFinalMemory(ctx, database.AgentTaskStatusBlocked, final)
 			r.mu.Lock()
 			r.lastReply = final
 			r.mu.Unlock()
 			return final, nil
 		}
-		return capture.finalText(), runErr
+		final := capture.finalText()
+		if strings.TrimSpace(final) == "" {
+			final = "子 Agent 执行失败：" + truncateProjectText(runErr.Error(), 1000)
+		}
+		_ = service.ensureTaskFinalMemory(ctx, database.AgentTaskStatusFailed, final)
+		return final, runErr
 	}
 
 	final := capture.finalText()
 	if final == "" {
 		final = "子 Agent 未返回文本结果。"
+	}
+	if err := service.ensureTaskFinalMemory(
+		ctx,
+		database.AgentTaskStatusCompleted,
+		final,
+	); err != nil {
+		log.Printf("subagent task memory final write failed kind=%s: %v", info.Kind, err)
 	}
 	if strings.EqualFold(strings.TrimSpace(agentKind), "worker") &&
 		strings.TrimSpace(hypothesisID) != "" &&
@@ -1281,6 +1310,16 @@ func (s *Service) runCoordinatedMissionLoop(
 		cancelWorkers()
 		workerWG.Wait()
 	}()
+	if allowed, gateErr := s.enforceMissionExecutionState(
+		ctx,
+		projectID,
+		execctx.UserID(ctx),
+		handle,
+	); gateErr != nil {
+		return false, gateErr
+	} else if !allowed {
+		return false, nil
+	}
 	if projectArtifactOnly {
 		if err := s.releaseAssetFocusForArtifactStage(
 			ctx,
@@ -1339,6 +1378,17 @@ func (s *Service) runCoordinatedMissionLoop(
 	firstPlannerRound := true
 	triageAttempted := map[string]bool{}
 	for {
+		if allowed, gateErr := s.enforceMissionExecutionState(
+			ctx,
+			projectID,
+			execctx.UserID(ctx),
+			handle,
+		); gateErr != nil {
+			return false, gateErr
+		} else if !allowed {
+			return false, nil
+		}
+		isFirstPlannerRound := firstPlannerRound
 		if firstPlannerRound {
 			firstPlannerRound = false
 		} else {
@@ -1462,10 +1512,43 @@ func (s *Service) runCoordinatedMissionLoop(
 			releaseTriggers()
 			return false, countErr
 		}
+		missionEvents, missionEventErr := s.pendingPlannerMissionEvents(
+			ctx,
+			projectID,
+			execctx.UserID(ctx),
+		)
+		if missionEventErr != nil {
+			releaseTriggers()
+			return false, fmt.Errorf("读取 MissionEvent 失败: %w", missionEventErr)
+		}
+		missionEventThrough := int64(0)
+		if len(missionEvents) > 0 {
+			missionEventThrough = missionEvents[len(missionEvents)-1].Sequence
+		}
+		invocation := resolvePlanningInvocation(
+			isFirstPlannerRound,
+			triggers,
+			missionEvents,
+			beforeActive,
+		)
 		task := coordinatedPlannerTask(execution.Plan)
+		task += renderPlanningInvocation(invocation)
 		task += "\n\n【本轮 Trigger】\n" + renderPlannerTriggers(
 			plannerTriggerSummaries(triggers),
 		)
+		task += renderUntrustedPlannerData("mission-events", renderMissionEvents(missionEvents))
+		if invocation.Kind == planningInvocationStrategic {
+			if missionState, stateErr := s.buildMissionStateWithCompletion(
+				ctx,
+				projectID,
+				execctx.UserID(ctx),
+				handle,
+			); stateErr != nil {
+				log.Printf("agent orchestrator: 构建 Planner MissionState 失败: %v", stateErr)
+			} else {
+				task += renderUntrustedPlannerData("mission-state", renderMissionStateBrief(missionState))
+			}
+		}
 		if feedback := handle.takeFeedback(); len(feedback) > 0 {
 			task += "\n\n【主 Agent 人工纠偏】\n- " + strings.Join(feedback, "\n- ")
 		}
@@ -1484,6 +1567,78 @@ func (s *Service) runCoordinatedMissionLoop(
 			task += "\n\n【项目级工作】\n当前执行源码、二进制或项目级工作，不领取网络资产焦点。"
 			task += renderWorkProfileBrief(profile)
 			plannerCtx = workProfileContext(plannerCtx, profile)
+		}
+		planningScope := database.PlanningProjectScope(projectID)
+		if assetFocus != nil {
+			planningScope = database.PlanningAssetScope(assetFocus.AssetID)
+		}
+		planningOwner := execctx.ConversationID(ctx) + ":planner:" + randomID()
+		planningLease, leaseErr := s.db.AcquirePlanningLease(
+			ctx,
+			projectID,
+			planningScope,
+			planningOwner,
+			coordinatedPlanningLeaseTTL,
+		)
+		if leaseErr != nil {
+			releaseTriggers()
+			if errors.Is(leaseErr, database.ErrPlanningLeaseBusy) {
+				time.AfterFunc(coordinatedPlanningLeaseWait, handle.signalPlanner)
+				continue
+			}
+			return false, fmt.Errorf("获取 Planner 规划租约失败: %w", leaseErr)
+		}
+		planningState := execctx.NewPlanningState(
+			planningLease.ScopeKey,
+			planningLease.Owner,
+			planningLease.Version,
+		)
+		plannerCtx = execctx.WithPlanningState(plannerCtx, planningState)
+		leaseCtx, stopLeaseHeartbeat := context.WithCancel(ctx)
+		leaseLost := make(chan error, 1)
+		go func(lease database.PlanningLease) {
+			ticker := time.NewTicker(coordinatedPlanningRenew)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-leaseCtx.Done():
+					return
+				case <-ticker.C:
+					renewCtx, cancel := context.WithTimeout(leaseCtx, 3*time.Second)
+					err := s.db.RenewPlanningLease(renewCtx, lease, coordinatedPlanningLeaseTTL)
+					cancel()
+					if err != nil {
+						if !errors.Is(err, database.ErrPlanningLeaseLost) {
+							log.Printf(
+								"agent orchestrator: 续租 Planner 规划租约失败 project=%s scope=%s: %v",
+								lease.ProjectID,
+								lease.ScopeKey,
+								err,
+							)
+							continue
+						}
+						select {
+						case leaseLost <- err:
+						default:
+						}
+						return
+					}
+				}
+			}
+		}(*planningLease)
+		stopPlanningLease := func() {
+			stopLeaseHeartbeat()
+			releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+			if err := s.db.ReleasePlanningLease(releaseCtx, *planningLease); err != nil &&
+				!errors.Is(err, database.ErrPlanningLeaseLost) {
+				log.Printf(
+					"agent orchestrator: 释放 Planner 规划租约失败 project=%s scope=%s: %v",
+					projectID,
+					planningScope,
+					err,
+				)
+			}
+			cancel()
 		}
 		if !workersStarted {
 			startWorkers()
@@ -1504,13 +1659,21 @@ func (s *Service) runCoordinatedMissionLoop(
 			if !isGlobalLLMError(plannerErr) {
 				plannerErr = fatalErr
 			}
+		case lostErr := <-leaseLost:
+			cancelPlanner(lostErr)
+			plannerErr = <-plannerDone
+			if plannerErr == nil || !isGlobalLLMError(plannerErr) {
+				plannerErr = lostErr
+			}
 		case <-ctx.Done():
 			cancelPlanner(ctx.Err())
 			<-plannerDone
+			stopPlanningLease()
 			releaseTriggers()
 			return false, ctx.Err()
 		}
 		cancelPlanner(nil)
+		stopPlanningLease()
 		if plannerErr != nil {
 			releaseTriggers()
 			if beforeActive == 0 && isGlobalLLMError(plannerErr) {
@@ -1531,6 +1694,25 @@ func (s *Service) runCoordinatedMissionLoop(
 			completeCancel()
 			if completeErr != nil {
 				return false, fmt.Errorf("标记 Planner Trigger 已消费失败: %w", completeErr)
+			}
+			if missionEventThrough > 0 {
+				mission, missionErr := s.db.GetMissionForProject(
+					ctx,
+					projectID,
+					execctx.UserID(ctx),
+				)
+				if missionErr != nil {
+					return false, fmt.Errorf("读取 Mission 消费游标失败: %w", missionErr)
+				}
+				if mission != nil {
+					if err := s.acknowledgeMissionEvents(
+						ctx,
+						mission.ID,
+						missionEventThrough,
+					); err != nil {
+						return false, fmt.Errorf("标记 MissionEvent 已消费失败: %w", err)
+					}
+				}
 			}
 			plannerRounds++
 			coordinatedStateFromContext(ctx).markPlannerReady()
@@ -1664,7 +1846,58 @@ func (s *Service) runCoordinatedMissionLoop(
 					handle.signalPlanner()
 					continue
 				}
-				return false, nil
+				completion, completionErr := s.EvaluateMissionCompletion(
+					ctx,
+					projectID,
+					execctx.UserID(ctx),
+				)
+				if completionErr != nil {
+					return false, fmt.Errorf("Mission 完成评估失败: %w", completionErr)
+				}
+				if completion.Ready {
+					completed, completeErr := s.TryCompleteMission(
+						ctx,
+						projectID,
+						execctx.UserID(ctx),
+					)
+					if completeErr != nil {
+						return false, fmt.Errorf("Mission 完成落库失败: %w", completeErr)
+					}
+					if completed != nil {
+						completion = completed
+					}
+					if auditErr := s.auditMissionControl(
+						ctx,
+						execctx.UserID(ctx),
+						completion.MissionID,
+						"complete",
+						map[string]interface{}{
+							"outcome": completion.Outcome,
+							"source":  "orchestrator",
+						},
+					); auditErr != nil {
+						log.Printf("agent: Mission 自动完成审计写入失败 mission=%s: %v", completion.MissionID, auditErr)
+					}
+					return false, nil
+				}
+				if _, eventErr := s.recordMissionEvent(
+					ctx,
+					"mission.completion_rejected",
+					"mission",
+					completion.MissionID,
+					map[string]interface{}{
+						"missingChecks": completion.MissingChecks,
+						"outcome":       completion.Outcome,
+					},
+					fmt.Sprintf(
+						"mission.completion_rejected:%s:%s",
+						completion.MissionID,
+						missionCompletionBlockerKey(completion),
+					),
+				); eventErr != nil {
+					log.Printf("agent: Mission 拒绝完成事件写入失败 mission=%s: %v", completion.MissionID, eventErr)
+				}
+				continue
 			}
 			if beforeActive == 0 {
 				return false, fmt.Errorf(
@@ -1736,6 +1969,9 @@ const (
 	coordinatedPlannerAttempts   = 3
 	coordinatedPlannerRetryBase  = 500 * time.Millisecond
 	coordinatedAssetLeaseTTL     = 30 * time.Minute
+	coordinatedPlanningLeaseTTL  = 5 * time.Minute
+	coordinatedPlanningRenew     = 30 * time.Second
+	coordinatedPlanningLeaseWait = 2 * time.Second
 	workerStreamAttempts         = 3
 	workerStreamRetryBase        = time.Second
 	workerExecutionMaxAttempts   = 8
@@ -1931,13 +2167,13 @@ func (s *Service) runCoordinatedWorkerLoop(
 		}
 		var hypothesis *database.ProjectTestResult
 		if projectArtifactWorkOnly(ctx) {
-			hypothesis, err = s.db.ClaimNextNonWebProjectHypothesisForConversation(
+			hypothesis, err = s.scheduler().ClaimNonWebHypothesis(
 				ctx,
 				projectID,
 				conversationID,
 			)
 		} else if assetFocus != nil {
-			hypothesis, err = s.db.ClaimNextProjectHypothesisForConversationAssetLease(
+			hypothesis, err = s.scheduler().ClaimHypothesis(
 				ctx,
 				projectID,
 				ownerUserID,
@@ -1952,7 +2188,7 @@ func (s *Service) runCoordinatedWorkerLoop(
 			}
 		}
 		if err == nil && hypothesis == nil {
-			hypothesis, err = s.db.ClaimNextNonWebProjectHypothesisForConversation(
+			hypothesis, err = s.scheduler().ClaimNonWebHypothesis(
 				ctx,
 				projectID,
 				conversationID,
@@ -2014,7 +2250,7 @@ func (s *Service) runCoordinatedWorkerLoop(
 			workerCtx,
 			profile,
 		)
-		releaseResource, err := s.acquireResourceSlot(workerCtx, profile.ResourceClass)
+		releaseResource, err := s.scheduler().AcquireResource(workerCtx, profile.ResourceClass)
 		if err != nil {
 			reportError(err)
 			return
@@ -2190,6 +2426,31 @@ func (s *Service) runCoordinatedWorkerLoop(
 					updated.StateReason,
 				)
 				if !requeued {
+					if _, eventErr := s.recordMissionEvent(
+						ctx,
+						"work.outcome_recorded",
+						"hypothesis",
+						updated.ID,
+						map[string]interface{}{
+							"hypothesisId":   updated.ID,
+							"intentId":       updated.IntentID,
+							"assetId":        updated.AssetID,
+							"status":         updated.Status,
+							"executionState": updated.ExecutionState,
+							"outcomeState":   updated.OutcomeState,
+							"stateReason":    truncateProjectText(updated.StateReason, 1000),
+							"evidenceRefs":   updated.EvidenceRefs,
+						},
+						fmt.Sprintf(
+							"work.outcome:%s:%d:%s:%s",
+							updated.ID,
+							updated.Attempts,
+							updated.ExecutionState,
+							updated.OutcomeState,
+						),
+					); eventErr != nil {
+						log.Printf("agent: Worker Outcome MissionEvent 写入失败 hypothesis=%s: %v", updated.ID, eventErr)
+					}
 					s.enqueueWorkerProactiveUpdate(ctx, *updated, state, reason)
 					s.emitWorkerTerminalTrigger(ctx, *updated, state, reason)
 				}
@@ -2673,26 +2934,15 @@ func (s *Service) coordinatedAssetFocus(
 	}
 	sort.Strings(excludedIDs)
 	var claimed *database.ProjectAssetWork
-	if len(excludedIDs) > 0 {
-		claimed, err = s.db.ClaimNextProjectAssetWorkExcluding(
-			ctx,
-			projectID,
-			ownerUserID,
-			conversationID,
-			leaseOwner,
-			coordinatedAssetLeaseTTL,
-			excludedIDs,
-		)
-	} else {
-		claimed, err = s.db.ClaimNextProjectAssetWork(
-			ctx,
-			projectID,
-			ownerUserID,
-			conversationID,
-			leaseOwner,
-			coordinatedAssetLeaseTTL,
-		)
-	}
+	claimed, err = s.scheduler().ClaimAssetFocus(
+		ctx,
+		projectID,
+		ownerUserID,
+		conversationID,
+		leaseOwner,
+		excludedIDs,
+		coordinatedAssetLeaseTTL,
+	)
 	if err == nil && claimed != nil {
 		if _, resumeErr := s.db.ResumePriorityPausedProjectHypothesesForAsset(
 			ctx,
@@ -2870,39 +3120,14 @@ func (s *Service) runAssetHTTPTriageBatch(
 		return nil
 	}
 	defer s.releaseAssetHTTPTriage(projectID)
-	var builder strings.Builder
-	builder.WriteString("你是 Sophon 的 HTTP Triage Worker。当前批次只做一次 HTTP 快速探测，不进行漏洞利用、目录爆破或深度扫描。\n")
-	builder.WriteString("要求：\n")
-	builder.WriteString("- 使用批量 httpx JSON 输出，一次执行覆盖本批资产，禁止逐资产启动独立 Worker。\n")
-	builder.WriteString("- 默认只使用 GET 或 HEAD，不发送 Cookie、Token、密码或写请求。\n")
-	builder.WriteString("- 跨域重定向只记录，不跟随到授权范围外。\n")
-	builder.WriteString("- 写回 project_record_http_profiles，并为每条结果提供真实完成工具执行的 evidence_refs。\n")
-	builder.WriteString("- 失败结果也写回 probe error；不要继续深测。\n\n")
-	builder.WriteString("待探测资产：\n")
-	for _, asset := range assets {
-		builder.WriteString(fmt.Sprintf(
-			"- asset_id=%s kind=%s value=%s\n",
-			asset.ID,
-			asset.Kind,
-			asset.Value,
-		))
+	userID := strings.TrimSpace(execctx.UserID(ctx))
+	if userID == "" && len(assets) > 0 {
+		userID = strings.TrimSpace(assets[0].OwnerUserID)
 	}
-	runner := s.subagents
-	if runner == nil {
-		runner = newSubAgentRunner(s)
+	if userID == "" {
+		return fmt.Errorf("HTTP Triage 缺少用户上下文")
 	}
-	_, err := runner.runWithOptions(
-		execctx.WithProjectID(ctx, projectID),
-		builder.String(),
-		subagentModeExecute,
-		"",
-		"worker",
-		"HTTP Triage",
-		"",
-		"",
-		"",
-		nil,
-	)
+	_, err := s.probeHTTPAssets(ctx, projectID, userID, assets, false, true)
 	return err
 }
 

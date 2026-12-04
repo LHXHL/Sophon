@@ -28,10 +28,25 @@ interface Asset {
   httpBodyLength: number
   httpProbeState: string
   httpDuplicateOfAssetId: string
+  httpFingerprints?: AssetFingerprint[]
   httpScreenshotState?: string
   httpScreenshotError?: string
   createdAt: string
   updatedAt: string
+}
+
+interface AssetFingerprint {
+  name: string
+  category?: string
+  priority?: number
+  ruleVersion?: string
+  matchedFields?: string[]
+  lastSeenAt?: string
+}
+
+interface AssetFingerprintFilterOption {
+  name: string
+  count: number
 }
 
 interface Project {
@@ -59,6 +74,9 @@ interface AssetDeleteImpact {
   memoryEntities: number
   findings: number
   tests: number
+  httpProfiles: number
+  httpObservations: number
+  httpFingerprints: number
   graphNodes: number
   campaignRecords: number
   conversations: number
@@ -86,6 +104,7 @@ const KNOWN_KINDS = ['domain', 'ip', 'url', 'source']
 
 const assets = ref<Asset[]>([])
 const projects = ref<Project[]>([])
+const fingerprintOptions = ref<AssetFingerprintFilterOption[]>([])
 const loading = ref(false)
 const error = ref('')
 const notice = ref('')
@@ -96,6 +115,7 @@ const deleteImpact = ref<AssetDeleteImpact | null>(null)
 const deleteImpactLoading = ref(false)
 const deleteImpactError = ref('')
 const deleting = ref(false)
+const fingerprintTarget = ref<Asset | null>(null)
 const copiedId = ref('')
 let copyTimer: number | undefined
 
@@ -104,6 +124,7 @@ const filters = reactive({
   projectId: '',
   kind: '',
   status: '',
+  fingerprint: '',
   sort: 'updated_desc',
 })
 
@@ -235,6 +256,22 @@ function assetScreenshotLabel(asset: Asset) {
   }
 }
 
+function visibleFingerprints(asset: Asset) {
+  return (asset.httpFingerprints ?? []).slice(0, 2)
+}
+
+function hiddenFingerprintCount(asset: Asset) {
+  return Math.max(0, (asset.httpFingerprints?.length ?? 0) - 2)
+}
+
+function openFingerprintDetails(asset: Asset) {
+  fingerprintTarget.value = asset
+}
+
+function closeFingerprintDetails() {
+  fingerprintTarget.value = null
+}
+
 function assetScreenshotURL(asset: Asset) {
   return `/api/assets/${encodeURIComponent(asset.id)}/screenshot`
 }
@@ -325,6 +362,9 @@ async function load(resetPage = false) {
     if (filters.status) {
       query.set('status', filters.status)
     }
+    if (filters.fingerprint) {
+      query.set('fingerprint', filters.fingerprint)
+    }
     query.set('sort', filters.sort)
     const response = await apiGet<{ items: Asset[]; total: number }>(
       `/assets?${query.toString()}`,
@@ -370,6 +410,34 @@ async function loadProjects() {
   }
 }
 
+async function loadFingerprintOptions() {
+  try {
+    const query = new URLSearchParams()
+    if (filters.projectId) {
+      query.set('projectId', filters.projectId)
+    }
+    const response = await apiGet<{ items: AssetFingerprintFilterOption[] }>(
+      `/assets/fingerprint-options?${query.toString()}`,
+    )
+    fingerprintOptions.value = response.items ?? []
+    if (
+      filters.fingerprint &&
+      filters.fingerprint !== '__none__' &&
+      !fingerprintOptions.value.some((item) => item.name === filters.fingerprint)
+    ) {
+      filters.fingerprint = ''
+    }
+  } catch {
+    fingerprintOptions.value = []
+  }
+}
+
+async function changeProjectFilter() {
+  filters.fingerprint = ''
+  await loadFingerprintOptions()
+  applyFilters()
+}
+
 async function run(action: () => Promise<void>, successText = '') {
   error.value = ''
   notice.value = ''
@@ -388,7 +456,9 @@ function resetFilters() {
   filters.projectId = ''
   filters.kind = ''
   filters.status = ''
+  filters.fingerprint = ''
   filters.sort = 'updated_desc'
+  void loadFingerprintOptions()
   void load(true)
 }
 
@@ -567,7 +637,7 @@ function changeAssetPageSize(pageSize: number) {
 }
 
 onMounted(() => {
-  void Promise.all([load(), loadProjects()])
+  void Promise.all([load(), loadProjects(), loadFingerprintOptions()])
 })
 
 onUnmounted(() => {
@@ -669,7 +739,7 @@ onUnmounted(() => {
         <select
           v-model="filters.projectId"
           :aria-label="t('asset.project')"
-          @change="applyFilters"
+          @change="changeProjectFilter"
         >
           <option value="">{{ t('asset.allProjects') }}</option>
           <option v-for="project in projects" :key="project.id" :value="project.id">{{ project.name }}</option>
@@ -677,6 +747,13 @@ onUnmounted(() => {
         <select v-model="filters.status" :aria-label="t('common.status')" @change="applyFilters">
           <option value="">{{ t('asset.allStatus') }}</option>
           <option v-for="option in STATUS_OPTIONS" :key="option.value" :value="option.value">{{ option.label }}</option>
+        </select>
+        <select v-model="filters.fingerprint" :aria-label="t('asset.fingerprintFilter')" @change="applyFilters">
+          <option value="">{{ t('asset.allFingerprints') }}</option>
+          <option value="__none__">{{ t('asset.noFingerprint') }}</option>
+          <option v-for="option in fingerprintOptions" :key="option.name" :value="option.name">
+            {{ option.name }} ({{ option.count }})
+          </option>
         </select>
         <select v-model="filters.kind" :aria-label="t('asset.allKinds')" @change="applyFilters">
           <option value="">{{ t('asset.allKinds') }}</option>
@@ -729,6 +806,7 @@ onUnmounted(() => {
               <th>{{ t('project.assetValue') }}</th>
               <th>{{ t('project.assetHTTP') }}</th>
               <th>{{ t('project.assetHTTPTitle') }}</th>
+              <th>{{ t('fingerprint.column') }}</th>
               <th>{{ t('project.assetHTTPLength') }}</th>
               <th>{{ t('project.assetHTTPScreenshot') }}</th>
               <th>{{ t('asset.project') }}</th>
@@ -777,6 +855,21 @@ onUnmounted(() => {
                   {{ asset.httpTitle || '-' }}
                 </span>
               </td>
+              <td>
+                <button
+                  v-if="asset.httpFingerprints?.length"
+                  class="asset-fingerprint-cell"
+                  type="button"
+                  :title="t('fingerprint.openDetails')"
+                  @click="openFingerprintDetails(asset)"
+                >
+                  <span v-for="item in visibleFingerprints(asset)" :key="item.name">
+                    {{ item.name }}
+                  </span>
+                  <small v-if="hiddenFingerprintCount(asset)">+{{ hiddenFingerprintCount(asset) }}</small>
+                </button>
+                <span v-else class="asset-fingerprint-empty">-</span>
+              </td>
               <td><span class="asset-http-length">{{ assetHTTPLength(asset) }}</span></td>
               <td>
                 <a
@@ -806,7 +899,7 @@ onUnmounted(() => {
                 </span>
               </td>
               <td><span class="asset-project-badge">{{ projectName(asset.projectId) }}</span></td>
-              <td><span class="asset-source-badge" :class="`source-${asset.source || 'unknown'}`">{{ sourceLabel(asset.source) }}</span></td>
+              <td class="asset-source-cell"><span class="asset-source-badge" :class="`source-${asset.source || 'unknown'}`">{{ sourceLabel(asset.source) }}</span></td>
               <td class="asset-status-column"><span class="asset-state" :class="`tone-${asset.status}`"><i></i>{{ statusLabel(asset.status) }}</span></td>
               <td><span class="asset-criticality" :class="`tone-${asset.criticality}`">{{ criticalityLabel(asset.criticality) }}</span></td>
               <td>
@@ -900,6 +993,38 @@ onUnmounted(() => {
     </Teleport>
 
     <Teleport to="body">
+      <div v-if="fingerprintTarget" class="asset-dialog-layer" @click.self="closeFingerprintDetails">
+        <aside class="asset-dialog fingerprint-detail-dialog" role="dialog" aria-modal="true">
+          <header>
+            <span class="fingerprint-detail-mark" aria-hidden="true"></span>
+            <div>
+              <span class="asset-code">HTTP FINGERPRINTS</span>
+              <h2>{{ fingerprintTarget.name }}</h2>
+            </div>
+          </header>
+          <p class="fingerprint-detail-value">{{ fingerprintTarget.value }}</p>
+          <div class="fingerprint-detail-list">
+            <article v-for="item in fingerprintTarget.httpFingerprints" :key="item.name">
+              <header>
+                <strong>{{ item.name }}</strong>
+                <span v-if="item.category">{{ item.category }}</span>
+              </header>
+              <dl>
+                <div><dt>{{ t('fingerprint.priority') }}</dt><dd>{{ item.priority ?? '-' }}</dd></div>
+                <div><dt>{{ t('fingerprint.ruleVersion') }}</dt><dd><code>{{ item.ruleVersion?.slice(0, 12) || '-' }}</code></dd></div>
+                <div><dt>{{ t('fingerprint.matchedFields') }}</dt><dd>{{ item.matchedFields?.join(', ') || '-' }}</dd></div>
+                <div><dt>{{ t('fingerprint.lastSeenAt') }}</dt><dd>{{ item.lastSeenAt ? formatTime(item.lastSeenAt) : '-' }}</dd></div>
+              </dl>
+            </article>
+          </div>
+          <footer>
+            <button class="button compact" type="button" @click="closeFingerprintDetails">{{ t('common.close') }}</button>
+          </footer>
+        </aside>
+      </div>
+    </Teleport>
+
+    <Teleport to="body">
       <div v-if="deleteTarget" class="asset-dialog-layer" @click.self="closeDeleteDialog">
         <aside class="asset-dialog" role="dialog" aria-modal="true">
           <header><span class="asset-warning" aria-hidden="true">!</span><div><span class="asset-code">ASSET REMOVAL</span><h2>{{ t('asset.deleteTitle') }}</h2></div></header>
@@ -914,6 +1039,8 @@ onUnmounted(() => {
               <li><span>{{ t('asset.deleteImpactFacts') }}</span><b>{{ deleteImpact.facts }}</b></li>
               <li><span>{{ t('asset.deleteImpactFindings') }}</span><b>{{ deleteImpact.findings }}</b></li>
               <li><span>{{ t('asset.deleteImpactTests') }}</span><b>{{ deleteImpact.tests }}</b></li>
+              <li><span>{{ t('fingerprint.deleteImpactObservations') }}</span><b>{{ deleteImpact.httpObservations }}</b></li>
+              <li><span>{{ t('fingerprint.deleteImpactMatches') }}</span><b>{{ deleteImpact.httpFingerprints }}</b></li>
               <li><span>{{ t('asset.deleteImpactGraphNodes') }}</span><b>{{ deleteImpact.graphNodes }}</b></li>
               <li><span>{{ t('asset.deleteImpactCampaigns') }}</span><b>{{ deleteImpact.campaignRecords }}</b></li>
               <li><span>{{ t('asset.deleteImpactConversations') }}</span><b>{{ deleteImpact.conversations }}</b></li>
@@ -1351,7 +1478,7 @@ onUnmounted(() => {
 
 .asset-filter-main {
   display: grid;
-  grid-template-columns: minmax(220px, 2fr) repeat(4, minmax(112px, 1fr)) auto;
+  grid-template-columns: minmax(220px, 2fr) repeat(5, minmax(112px, 1fr)) auto;
   gap: 8px;
   align-items: center;
 }
@@ -2227,6 +2354,47 @@ onUnmounted(() => {
   white-space: nowrap;
 }
 
+.asset-fingerprint-cell {
+  display: flex;
+  max-width: 210px;
+  align-items: center;
+  gap: 3px;
+  padding: 0;
+  border: 0;
+  color: var(--asset-mint);
+  background: transparent;
+  cursor: pointer;
+}
+
+.asset-fingerprint-cell > span {
+  display: block;
+  min-width: 0;
+  max-width: 88px;
+  overflow: hidden;
+  padding: 2px 5px;
+  border: 1px solid color-mix(in srgb, var(--asset-mint) 40%, var(--border));
+  border-radius: 2px;
+  font-family: var(--mono);
+  font-size: 8px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.asset-fingerprint-cell > small {
+  color: var(--text-muted);
+  font-family: var(--mono);
+  font-size: 9px;
+}
+
+.asset-fingerprint-cell:hover > span {
+  border-color: var(--asset-mint);
+  background: color-mix(in srgb, var(--asset-mint) 9%, transparent);
+}
+
+.asset-fingerprint-empty {
+  color: var(--text-muted);
+}
+
 .asset-http-length {
   color: var(--text-muted);
   font-family: var(--mono);
@@ -2617,6 +2785,12 @@ onUnmounted(() => {
   color: var(--text-secondary);
   background: var(--surface);
   font-family: var(--mono);
+  white-space: nowrap;
+}
+
+.asset-source-cell {
+  min-width: 80px;
+  white-space: nowrap;
 }
 
 .asset-quality-badge {
@@ -2827,6 +3001,90 @@ onUnmounted(() => {
   margin-top: 14px;
 }
 
+.fingerprint-detail-dialog {
+  width: min(680px, calc(100vw - 28px));
+  max-height: min(720px, calc(100vh - 28px));
+  overflow: auto;
+  border-color: color-mix(in srgb, var(--asset-mint) 42%, var(--border));
+}
+
+.fingerprint-detail-mark {
+  display: grid;
+  flex: 0 0 34px;
+  width: 34px;
+  height: 34px;
+  border: 1px solid color-mix(in srgb, var(--asset-mint) 50%, var(--border));
+  border-radius: 50%;
+  background:
+    radial-gradient(circle, var(--asset-mint) 0 2px, transparent 3px),
+    color-mix(in srgb, var(--asset-mint) 8%, var(--surface));
+  box-shadow: inset 0 0 0 6px color-mix(in srgb, var(--asset-mint) 5%, transparent);
+}
+
+.fingerprint-detail-value {
+  overflow: hidden;
+  font-family: var(--mono);
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.fingerprint-detail-list {
+  display: grid;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.fingerprint-detail-list article {
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-left: 2px solid color-mix(in srgb, var(--asset-mint) 62%, var(--border));
+  background: var(--surface-soft);
+}
+
+.fingerprint-detail-list article > header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.fingerprint-detail-list article > header span {
+  color: var(--text-muted);
+  font-family: var(--mono);
+  font-size: 9px;
+}
+
+.fingerprint-detail-list dl {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 14px;
+  margin: 9px 0 0;
+}
+
+.fingerprint-detail-list dl > div {
+  display: flex;
+  min-width: 0;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.fingerprint-detail-list dt {
+  color: var(--text-muted);
+  font-size: 10px;
+}
+
+.fingerprint-detail-list dd {
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  color: var(--text-secondary);
+  font-size: 10px;
+  text-align: right;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 @keyframes asset-scan-line {
   from {
     left: 0;
@@ -2949,6 +3207,7 @@ onUnmounted(() => {
       'http http length'
       'screenshot screenshot screenshot'
       'title title title'
+      'fingerprints fingerprints fingerprints'
       'project project risk'
       'source source source';
     gap: 5px;
@@ -2989,13 +3248,19 @@ onUnmounted(() => {
   }
 
   .asset-table td:nth-child(6) {
+    grid-area: fingerprints;
+    display: flex;
+    align-items: center;
+  }
+
+  .asset-table td:nth-child(7) {
     grid-area: length;
     display: flex;
     align-items: center;
     justify-content: flex-end;
   }
 
-  .asset-table td:nth-child(7) {
+  .asset-table td:nth-child(8) {
     grid-area: screenshot;
     display: flex;
     align-items: center;
@@ -3006,39 +3271,39 @@ onUnmounted(() => {
     height: 124px;
   }
 
-  .asset-table td:nth-child(8) {
+  .asset-table td:nth-child(9) {
     grid-area: project;
     display: flex;
     align-items: center;
   }
 
-  .asset-table td:nth-child(9) {
+  .asset-table td:nth-child(10) {
     grid-area: source;
     display: flex;
     align-items: center;
   }
 
-  .asset-table td:nth-child(10) {
+  .asset-table td:nth-child(11) {
     grid-area: status;
     display: flex;
     align-items: center;
   }
 
-  .asset-table td:nth-child(11) {
+  .asset-table td:nth-child(12) {
     grid-area: criticality;
     display: flex;
     align-items: center;
     justify-content: flex-end;
   }
 
-  .asset-table td:nth-child(12) {
+  .asset-table td:nth-child(13) {
     grid-area: risk;
     display: flex;
     align-items: center;
     justify-content: flex-end;
   }
 
-  .asset-table td:nth-child(13) {
+  .asset-table td:nth-child(14) {
     display: none;
   }
 

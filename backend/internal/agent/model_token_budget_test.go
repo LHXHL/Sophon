@@ -73,6 +73,54 @@ func TestTokenBudgetStopsStartingAnotherSegmentAtNinetyEightPercent(t *testing.T
 	}
 }
 
+func TestTokenBudgetInjectsTaskMemoryCheckpointAtSixtyPercent(t *testing.T) {
+	base := &recordingModel{}
+	wrapped := wrapModelTokenBudget(base)
+	ctx := context.WithValue(context.Background(), runTokenBudgetKey{}, &runTokenBudget{limit: 1000})
+	budget := runTokenBudgetFromContext(ctx)
+	budget.add(600)
+	if _, err := wrapped.Generate(ctx, []*schema.Message{schema.UserMessage("continue")}); err != nil {
+		t.Fatal(err)
+	}
+	if !inputContains(base.inputs[len(base.inputs)-1], "任务工作记忆守卫") ||
+		!inputContains(base.inputs[len(base.inputs)-1], "task_plan_update") {
+		t.Fatal("Token 达到 60% 时应注入任务记忆检查点守卫")
+	}
+	if _, err := wrapped.Generate(ctx, []*schema.Message{schema.UserMessage("continue")}); err != nil {
+		t.Fatal(err)
+	}
+	if inputContains(base.inputs[len(base.inputs)-1], "任务工作记忆守卫") {
+		t.Fatal("Token 检查点守卫只应注入一次")
+	}
+}
+
+func TestTokenBudgetFinalWarningSavesCheckpointWithoutToolDemand(t *testing.T) {
+	base := &recordingModel{}
+	wrapped := wrapModelTokenBudget(base)
+	budget := &runTokenBudget{limit: 1000}
+	hookCalls := 0
+	budget.SetCheckpointHook(func(context.Context) error {
+		hookCalls++
+		return nil
+	})
+	ctx := context.WithValue(context.Background(), runTokenBudgetKey{}, budget)
+	budget.add(980)
+	if _, err := wrapped.Generate(ctx, []*schema.Message{schema.UserMessage("continue")}); err != nil {
+		t.Fatal(err)
+	}
+	input := base.inputs[len(base.inputs)-1]
+	if hookCalls != 1 {
+		t.Fatalf("达到收尾阈值时应保存一次自动检查点，实际 %d", hookCalls)
+	}
+	if !inputContains(input, "系统 Token 预算提醒") ||
+		!inputContains(input, "禁止调用新工具") {
+		t.Fatal("达到 98% 时应要求停止扩展并总结")
+	}
+	if inputContains(input, "task_checkpoint_write") {
+		t.Fatal("收尾提醒不能同时要求调用任务记忆工具")
+	}
+}
+
 func TestWrapModelTokenBudgetWithToolsSharesContextBudget(t *testing.T) {
 	base := &recordingModel{}
 	first := wrapModelTokenBudget(base)

@@ -1372,6 +1372,13 @@ func TestReconcileAuditFactProducerDeclarationsUnlocksExistingFact(t *testing.T)
 	if err != nil {
 		t.Fatalf("创建下游任务失败: %v", err)
 	}
+	if err := db.setAppMetadata(
+		ctx,
+		"audit_fact_producer_declarations_reconciled_v2",
+		"0",
+	); err != nil {
+		t.Fatalf("重置迁移标记失败: %v", err)
+	}
 	updated, err := db.ReconcileAuditFactProducerDeclarations(ctx)
 	if err != nil || updated != 1 {
 		t.Fatalf("生产者声明修复失败: updated=%d err=%v", updated, err)

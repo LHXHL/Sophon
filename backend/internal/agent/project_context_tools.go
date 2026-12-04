@@ -31,6 +31,7 @@ func newProjectContextTools(service *Service) []tool.BaseTool {
 	return []tool.BaseTool{
 		newSearchProjectHistoryTool(service),
 		newDiscoverProjectSourcesTool(service),
+		service.projectMissionStateTool(),
 	}
 }
 

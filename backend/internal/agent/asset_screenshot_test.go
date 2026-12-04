@@ -3,7 +3,6 @@ package agent
 import (
 	"context"
 	"errors"
-	"fmt"
 	"image"
 	"image/color"
 	"image/png"
@@ -88,17 +87,15 @@ func TestCaptureAssetScreenshotStoresValidatedPNG(t *testing.T) {
 	if err := template.Close(); err != nil {
 		t.Fatalf("关闭测试图片失败: %v", err)
 	}
-	scriptPath := filepath.Join(root, "fake-httpx")
-	script := fmt.Sprintf(
-		"#!/bin/sh\nif [ \"$1\" = \"-version\" ]; then echo 'projectdiscovery.io'; exit 0; fi\ncp '%s' screenshot.png\nprintf '{\"screenshot_path\":\"%%s\"}\\n' \"$PWD/screenshot.png\"\n",
-		strings.ReplaceAll(templatePath, "'", "'\\''"),
-	)
-	if err := os.WriteFile(scriptPath, []byte(script), 0o700); err != nil {
-		t.Fatalf("写入 fake httpx 失败: %v", err)
+	templateBytes, err := os.ReadFile(templatePath)
+	if err != nil {
+		t.Fatalf("读取测试图片失败: %v", err)
 	}
-	t.Setenv("SOPHON_HTTPX_PATH", scriptPath)
 	service := &Service{cfg: config.Config{}}
 	service.SetAssetScreenshotStorage(storage)
+	service.screenshotCapture = func(context.Context, string) ([]byte, error) {
+		return templateBytes, nil
+	}
 	relative, size, err := service.captureAssetScreenshot(context.Background(), database.AssetScreenshotTarget{
 		ProjectID: "project-1",
 		Asset: database.Asset{
@@ -135,14 +132,11 @@ func TestCaptureAssetScreenshotTreatsEmptyFileAsPermanentSkip(t *testing.T) {
 			},
 		},
 	}, filepath.Join(root, "data"))
-	scriptPath := filepath.Join(root, "fake-empty-httpx")
-	script := "#!/bin/sh\nif [ \"$1\" = \"-version\" ]; then echo 'projectdiscovery.io'; exit 0; fi\n: > screenshot.png\nprintf '{\"screenshot_path\":\"%s\"}\\n' \"$PWD/screenshot.png\"\n"
-	if err := os.WriteFile(scriptPath, []byte(script), 0o700); err != nil {
-		t.Fatalf("写入 fake httpx 失败: %v", err)
-	}
-	t.Setenv("SOPHON_HTTPX_PATH", scriptPath)
 	service := &Service{cfg: config.Config{}}
 	service.SetAssetScreenshotStorage(storage)
+	service.screenshotCapture = func(context.Context, string) ([]byte, error) {
+		return []byte{}, nil
+	}
 	_, _, err := service.captureAssetScreenshot(context.Background(), database.AssetScreenshotTarget{
 		ProjectID: "project-1",
 		Asset: database.Asset{

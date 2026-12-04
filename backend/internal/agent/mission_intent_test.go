@@ -1302,7 +1302,7 @@ func TestCoordinatedCodeAuditMainAgentKeepsAllNonLocalTools(t *testing.T) {
 	})
 	for _, toolName := range []string{
 		mcpUseToolName,
-		pentToolExecute, "project_plan_hypotheses", "project_start_hypothesis",
+		pentToolExecute, "project_plan_hypotheses", planningDecisionToolName, "project_start_hypothesis",
 		"project_complete_hypothesis", "project_report_finding", "project_record_test",
 		readSkillToolName, internetSearchToolName, "project_insert_assets",
 	} {
@@ -1345,14 +1345,15 @@ func TestCoordinatedCodeAuditMainAgentKeepsAllNonLocalTools(t *testing.T) {
 }
 
 func TestCoordinatedModeAllowsPlannerAndWorkerRoles(t *testing.T) {
-	if !plannerRoleToolAllowed("project_plan_hypotheses") ||
+	if !plannerRoleToolAllowed(planningDecisionToolName) ||
 		!plannerRoleToolAllowed("project_plan_frontier") ||
 		!plannerRoleToolAllowed("project_list_assets") ||
 		!plannerRoleToolAllowed(readSkillToolName) ||
 		!plannerRoleToolAllowed(intelSearchToolName) ||
 		!plannerRoleToolAllowed(internetSearchToolName) ||
 		!plannerRoleToolAllowed("project_insert_assets") ||
-		!plannerRoleToolAllowed("project_prove_goal") ||
+		plannerRoleToolAllowed("project_plan_hypotheses") ||
+		plannerRoleToolAllowed("project_prove_goal") ||
 		plannerRoleToolAllowed("exec") ||
 		plannerRoleToolAllowed(mcpUseToolName) ||
 		plannerRoleToolAllowed("project_add_intent") ||
@@ -1360,6 +1361,12 @@ func TestCoordinatedModeAllowsPlannerAndWorkerRoles(t *testing.T) {
 		plannerRoleToolAllowed("project_update_goal") ||
 		plannerRoleToolAllowed("project_add_goal") {
 		t.Fatal("Planner 工具边界错误")
+	}
+	if !plannerRoleToolAllowed(taskPlanUpdateToolName) ||
+		!plannerRoleToolAllowed(taskCheckpointWriteToolName) ||
+		!workerRoleToolAllowed(taskPlanUpdateToolName) ||
+		!coordinatedMainToolAllowed(taskMemoryGetToolName) {
+		t.Fatal("主 Agent、Planner 和 Worker 应允许任务工作记忆工具")
 	}
 	if !coordinatedMainToolAllowed("project_plan_frontier") ||
 		!coordinatedMainToolAllowed("project_record_link") ||
@@ -1383,7 +1390,8 @@ func TestCoordinatedModeAllowsPlannerAndWorkerRoles(t *testing.T) {
 		!workerRoleToolAllowed("project_insert_assets") ||
 		!workerRoleToolAllowed("project_record_link") ||
 		workerRoleToolAllowed("project_plan_frontier") ||
-		workerRoleToolAllowed("project_plan_hypotheses") {
+		workerRoleToolAllowed("project_plan_hypotheses") ||
+		workerRoleToolAllowed(planningDecisionToolName) {
 		t.Fatal("Worker 工具边界错误")
 	}
 
@@ -2611,7 +2619,7 @@ func TestMainAgentInstructionUsesSingleRolePrompt(t *testing.T) {
 	}
 }
 
-func TestMainAgentInstructionUsesStoredMainAgentPrompt(t *testing.T) {
+func TestMainAgentInstructionUsesYAMLPromptInsteadOfDatabaseCache(t *testing.T) {
 	db, err := database.Open(filepath.Join(t.TempDir(), "main-agent-prompt.db"))
 	if err != nil {
 		t.Fatalf("打开数据库失败: %v", err)
@@ -2630,7 +2638,8 @@ func TestMainAgentInstructionUsesStoredMainAgentPrompt(t *testing.T) {
 		t.Fatalf("更新主 Agent Prompt 失败: %v", err)
 	}
 	instruction := (&Service{db: db}).mainAgentInstruction(ctx)
-	if instruction != role.Prompt {
-		t.Fatalf("运行时未使用数据库主 Agent Prompt: %q", instruction)
+	if !strings.Contains(instruction, mainAgentPrompt) ||
+		strings.Contains(instruction, "数据库中的唯一主 Agent Prompt") {
+		t.Fatalf("运行时未使用 YAML 主 Agent Prompt: %q", instruction)
 	}
 }

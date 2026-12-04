@@ -7,10 +7,12 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	agentpkg "sophon/internal/agent"
+	agentrolepkg "sophon/internal/agentrole"
 	"sophon/internal/database"
 
 	"github.com/gin-gonic/gin"
@@ -349,5 +351,109 @@ func TestVulnerabilityReviewerCanBeEditedDisabledButNotDeleted(t *testing.T) {
 	handler.Delete(deleteCtx)
 	if deleteRecorder.Code != http.StatusBadRequest {
 		t.Fatalf("漏洞审核角色不允许删除: %d %s", deleteRecorder.Code, deleteRecorder.Body.String())
+	}
+}
+
+func TestSystemAgentPromptUpdateWritesYAMLAndDatabaseCache(t *testing.T) {
+	db, err := database.Open(filepath.Join(t.TempDir(), "role-yaml-edit.db"))
+	if err != nil {
+		t.Fatalf("打开数据库失败: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if err := agentpkg.EnsureSystemAgentRoles(t.Context(), db); err != nil {
+		t.Fatalf("初始化系统 Agent 失败: %v", err)
+	}
+	root := t.TempDir()
+	registry := agentrolepkg.NewRegistry(root, db)
+	if err := registry.Initialize(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	handler := NewAgentRoleHandler(db, "")
+	handler.SetAgentRoleRegistry(registry)
+	listCtx, listRecorder := vulnerabilityTestContext(
+		http.MethodGet,
+		"/api/agent-roles?includeInternal=true",
+		"",
+	)
+	handler.List(listCtx)
+	if listRecorder.Code != http.StatusOK {
+		t.Fatalf("读取 YAML 系统 Agent 列表失败: %d %s", listRecorder.Code, listRecorder.Body.String())
+	}
+	var listResponse struct {
+		Items []agentRoleListItem `json:"items"`
+	}
+	if err := json.Unmarshal(listRecorder.Body.Bytes(), &listResponse); err != nil {
+		t.Fatal(err)
+	}
+	mainEditable := false
+	for _, item := range listResponse.Items {
+		if item.ID == agentpkg.SystemMainAgentID && item.Kind == agentrolepkg.KindSystemAgent && item.Editable {
+			mainEditable = true
+		}
+	}
+	if !mainEditable {
+		t.Fatalf("YAML 主 Agent 应显示为可编辑: %+v", listResponse.Items)
+	}
+	role, err := registry.Get(t.Context(), agentpkg.SystemMainAgentID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	updatedPrompt := role.Prompt + "\n补充规则：优先检查用户指定入口。"
+	editCtx, editRecorder := vulnerabilityTestContext(
+		http.MethodPut,
+		"/api/agent-roles/"+role.ID,
+		fmt.Sprintf(
+			`{"name":%q,"description":%q,"prompt":%q,"icon":%q,"skills":[],"enabled":true}`,
+			role.Name,
+			role.Description,
+			updatedPrompt,
+			role.Icon,
+		),
+	)
+	editCtx.Params = gin.Params{{Key: "id", Value: role.ID}}
+	handler.Update(editCtx)
+	if editRecorder.Code >= http.StatusBadRequest {
+		t.Fatalf("系统 Agent Prompt 应允许编辑: %d %s", editRecorder.Code, editRecorder.Body.String())
+	}
+	stored, err := registry.Get(t.Context(), role.ID)
+	if err != nil || stored.Prompt != updatedPrompt {
+		t.Fatalf("YAML 运行态未更新: %+v err=%v", stored, err)
+	}
+	raw, err := os.ReadFile(registry.SourcePath(role.ID))
+	if err != nil || !strings.Contains(string(raw), "优先检查用户指定入口") {
+		t.Fatalf("系统 Agent Prompt 未写入 YAML: %v %s", err, raw)
+	}
+	cached, err := db.GetAgentRole(t.Context(), role.ID)
+	if err != nil || cached.Prompt != updatedPrompt {
+		t.Fatalf("数据库兼容缓存未更新: %+v err=%v", cached, err)
+	}
+
+	reviewer, err := registry.Get(t.Context(), agentpkg.SystemVulnerabilityReviewerID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	disableCtx, disableRecorder := vulnerabilityTestContext(
+		http.MethodPut,
+		"/api/agent-roles/"+reviewer.ID,
+		fmt.Sprintf(
+			`{"name":%q,"description":%q,"prompt":%q,"icon":%q,"skills":[],"enabled":false}`,
+			reviewer.Name,
+			reviewer.Description,
+			reviewer.Prompt,
+			reviewer.Icon,
+		),
+	)
+	disableCtx.Params = gin.Params{{Key: "id", Value: reviewer.ID}}
+	handler.Update(disableCtx)
+	if disableRecorder.Code >= http.StatusBadRequest {
+		t.Fatalf("漏洞审核 Agent 应允许停用: %d %s", disableRecorder.Code, disableRecorder.Body.String())
+	}
+	reviewer, err = registry.Get(t.Context(), reviewer.ID)
+	if err != nil || reviewer.Enabled {
+		t.Fatalf("YAML 中的漏洞审核 Agent 未停用: %+v err=%v", reviewer, err)
+	}
+	cachedReviewer, err := db.GetAgentRole(t.Context(), reviewer.ID)
+	if err != nil || cachedReviewer.Enabled {
+		t.Fatalf("数据库兼容缓存未同步停用状态: %+v err=%v", cachedReviewer, err)
 	}
 }

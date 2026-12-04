@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	agentrolepkg "sophon/internal/agentrole"
 	"sophon/internal/config"
 	"sophon/internal/database"
 )
@@ -158,5 +159,41 @@ func TestTaskProfileInstructionMarksInjectionPatterns(t *testing.T) {
 		if !strings.Contains(instruction, want) {
 			t.Fatalf("注入模板缺少保护提示 %q: %s", want, instruction)
 		}
+	}
+}
+
+func TestTaskProfileInstructionUsesYAMLRegistryAsRuntimeSource(t *testing.T) {
+	dir := t.TempDir()
+	db, err := database.Open(filepath.Join(dir, "registry-runtime.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	now := time.Now().UTC()
+	if err := db.CreateAgentRole(t.Context(), database.AgentRole{
+		ID: "role-yaml-runtime", Name: "YAML 模板", Prompt: "数据库旧 Prompt",
+		Enabled: true, CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rolesDir := filepath.Join(dir, "roles")
+	registry := agentrolepkg.NewRegistry(rolesDir, db)
+	if err := registry.Initialize(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	role, err := registry.Get(t.Context(), "role-yaml-runtime")
+	if err != nil {
+		t.Fatal(err)
+	}
+	role.Prompt = "YAML 新 Prompt"
+	if err := registry.Update(t.Context(), *role); err != nil {
+		t.Fatal(err)
+	}
+	service := &Service{db: db, cfg: config.Config{SkillsDir: filepath.Join(dir, "skills")}}
+	service.SetAgentRoleRegistry(registry)
+	instruction := service.taskProfileInstruction(t.Context(), role.ID)
+	if !strings.Contains(instruction, "YAML 新 Prompt") ||
+		strings.Contains(instruction, "数据库旧 Prompt") {
+		t.Fatalf("Task Profile 未读取 YAML 运行态: %s", instruction)
 	}
 }

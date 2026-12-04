@@ -130,6 +130,7 @@ func newProjectTools(service *Service) []tool.BaseTool {
 	tools := []tool.BaseTool{
 		service.projectListTool(),
 		service.projectGetTool(),
+		service.missionControlTool(),
 		service.recordFactTool(),
 		service.recordAuditTool(),
 		service.insertAssetsTool(),
@@ -139,6 +140,7 @@ func newProjectTools(service *Service) []tool.BaseTool {
 		service.nextAssetsTool(),
 		service.assetCloseoutTool(),
 		service.planHypothesesTool(),
+		service.submitPlanningDecisionTool(),
 		service.startHypothesisTool(),
 		service.completeHypothesisTool(),
 		service.recheckHypothesisTool(),
@@ -1973,6 +1975,8 @@ func (s *Service) recordFactTool() tool.BaseTool {
 			if err != nil {
 				return "", fmt.Errorf("读取审计依赖约束失败: %w", err)
 			}
+			isDependencyFact = isDependencyFact ||
+				strings.HasSuffix(strings.ToLower(strings.TrimSpace(key)), "/inventory")
 			if isDependencyFact {
 				if strings.TrimSpace(request.Evidence) == "" {
 					return "", fmt.Errorf("审计依赖 Fact 必须提供 evidence")
@@ -2088,18 +2092,6 @@ func (s *Service) recordFactTool() tool.BaseTool {
 			if saved == nil {
 				return "", fmt.Errorf("写入项目事实失败: 结果为空")
 			}
-			if intentID != "" &&
-				(isDependencyFact || strings.HasSuffix(strings.ToLower(key), "/inventory")) {
-				if _, err := s.db.AppendProjectHypothesisProducedFacts(
-					ctx,
-					projectID,
-					assetID,
-					intentID,
-					[]string{key},
-				); err != nil {
-					return "", fmt.Errorf("登记审计 Fact 生产者声明失败: %w", err)
-				}
-			}
 			releasedAuditTasks, releaseErr := s.releaseDependentAuditHypotheses(
 				ctx,
 				projectID,
@@ -2166,6 +2158,23 @@ func (s *Service) recordFactTool() tool.BaseTool {
 				message += fmt.Sprintf("；已链接 intent %s", intentID)
 			}
 			s.syncProjectGraph(ctx, projectID, userID)
+			if _, eventErr := s.recordMissionEvent(
+				ctx,
+				"fact.recorded",
+				"fact",
+				saved.ID,
+				map[string]interface{}{
+					"factId":     saved.ID,
+					"assetId":    saved.AssetID,
+					"key":        saved.Key,
+					"confidence": saved.Confidence,
+					"factType":   saved.FactType,
+					"memoryKind": saved.MemoryKind,
+				},
+				fmt.Sprintf("fact:%s:%d", saved.ID, saved.Version),
+			); eventErr != nil {
+				log.Printf("agent: Fact MissionEvent 写入失败 fact=%s: %v", saved.ID, eventErr)
+			}
 			if memoryKind == "constraint" {
 				s.emitAgentTrigger(
 					ctx,
@@ -2269,10 +2278,10 @@ func (s *Service) listAssetsTool() tool.BaseTool {
 func (s *Service) recordHTTPProfilesTool() tool.BaseTool {
 	return &jsonTool{
 		name: "project_record_http_profiles",
-		desc: "批量写回 httpx HTTP Triage 结果并计算页面指纹。只保存标题、状态码、长度、摘要和错误，不保存 Cookie、Token 或完整响应正文。",
+		desc: "兼容手工 HTTP Triage 的写回工具；优先使用内置 http_request。仅保存标题、状态码、长度、摘要和错误，不保存 Cookie、Token 或完整响应正文。",
 		params: map[string]*schema.ParameterInfo{
 			"profiles_json": stringParam(
-				`JSON 数组，例如 [{"asset_id":"asset-1","final_url":"https://a.com","status_code":200,"title":"登录后台","body_length":1234,"body_hash":"...","server":"nginx","evidence_refs":["tool:exec-1"]}]；evidence_refs 必须引用真实完成的 httpx 工具执行`,
+				`JSON 数组，例如 [{"asset_id":"asset-1","final_url":"https://a.com","status_code":200,"title":"登录后台","body_length":1234,"body_hash":"...","server":"nginx","evidence_refs":["tool:exec-1"]}]；evidence_refs 必须引用真实完成的 HTTP 探测执行`,
 				true,
 			),
 		},
@@ -3473,15 +3482,28 @@ func (s *Service) addIntentTool() tool.BaseTool {
 				Produces:             dependencyDecision.Produces,
 				Priority:             priority,
 				Required:             true,
+				RequiredSpecified:    true,
 				CreatedAt:            now,
 			}
 			if err := s.ensureWorkProfileForIntent(ctx, userID, projectID, &hypothesis); err != nil {
 				return "", err
 			}
-			saved, err := s.db.CreateProjectIntentWithHypothesis(ctx, intentNode, edges, hypothesis)
+			savedWrite, err := NewPlanningRegistry(s).CommitPreparedDirection(
+				ctx,
+				PreparedDirectionRequest{
+					ProjectID: projectID,
+					Direction: PreparedDirection{
+						AssetID:    assetID,
+						IntentNode: intentNode,
+						Edges:      edges,
+						Hypothesis: hypothesis,
+					},
+				},
+			)
 			if err != nil {
 				return "", fmt.Errorf("将 intent 加入 Worker 队列失败: %w", err)
 			}
+			saved := &savedWrite.Hypothesis
 			if dependencyDecision.Blocked {
 				s.auditAuditDAG(
 					ctx,

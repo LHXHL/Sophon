@@ -690,10 +690,9 @@ install_tools_container() {
   exec_sh "set -e
     T='${APP_ROOT}/thirdTools'
     if [ -f \"\$T/naabu_2.6.1_linux_${ARCH}.zip\" ]; then unzip -p \"\$T/naabu_2.6.1_linux_${ARCH}.zip\" naabu > \"\$T/naabu\"; fi
-    if [ -f \"\$T/httpx_1.12.0_linux_${ARCH}.zip\" ]; then unzip -p \"\$T/httpx_1.12.0_linux_${ARCH}.zip\" httpx > \"\$T/httpx\"; fi
     if [ -f \"\$T/katana_1.8.0_linux_${ARCH}.zip\" ]; then unzip -p \"\$T/katana_1.8.0_linux_${ARCH}.zip\" katana > \"\$T/katana\"; fi
     if [ -f \"\$T/ksubdomain_linux.zip\" ]; then unzip -p \"\$T/ksubdomain_linux.zip\" ksubdomain > \"\$T/ksubdomain\"; fi
-    for f in naabu httpx katana ksubdomain decompile.py; do
+    for f in naabu katana ksubdomain decompile.py; do
       [ -f \"\$T/\$f\" ] && chmod 0755 \"\$T/\$f\" || true
     done"
   if exec_sh "test -x '${APP_ROOT}/thirdTools/ksubdomain'" && \
@@ -722,7 +721,7 @@ install_tools_container() {
   else
     exec_sh "for f in suo5-linux-arm64 jadx/bin/jadx; do [ -f '${APP_ROOT}/thirdTools/'\$f ] && chmod 0755 '${APP_ROOT}/thirdTools/'\$f || true; done"
   fi
-  exec_sh "for f in ksubdomain naabu httpx katana; do if [ ! -x '${APP_ROOT}/thirdTools/'\$f ]; then echo \"可选工具未提供: \$f\" >&2; fi; done"
+  exec_sh "for f in ksubdomain naabu katana; do if [ ! -x '${APP_ROOT}/thirdTools/'\$f ]; then echo \"可选工具未提供: \$f\" >&2; fi; done"
   if exec_sh "test -f '${APP_ROOT}/deploy/container/set-tool-caps.sh'"; then
     exec_sh "SOPHON_APP_ROOT='${APP_ROOT}' sh '${APP_ROOT}/deploy/container/set-tool-caps.sh'"
   fi

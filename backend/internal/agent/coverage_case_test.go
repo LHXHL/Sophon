@@ -37,6 +37,9 @@ func TestPlanHypothesesCreatesDistinctParameterCoverageCases(t *testing.T) {
 		if item.CoverageKey == "" || item.CoverageSpec == "" {
 			t.Fatalf("coverage case 缺少结构化字段: %+v", item)
 		}
+		if item.CoverageCaseID == "" {
+			t.Fatalf("coverage case 缺少稳定 case_id: %+v", item)
+		}
 		keys[item.CoverageKey] = true
 	}
 	if len(keys) != 2 {

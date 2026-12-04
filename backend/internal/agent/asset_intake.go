@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"reflect"
 	"strings"
 	"sync"
 	"time"
@@ -302,8 +303,25 @@ func (s *Service) runAssetHTTPTriageTarget(
 	target database.ProjectHTTPTriageTarget,
 	key string,
 ) {
+	mission, missionErr := s.db.GetMissionForProject(ctx, target.ProjectID, target.OwnerUserID)
+	if missionErr != nil {
+		s.recordAssetHTTPTriageResult(key, missionErr)
+		return
+	}
+	if mission != nil &&
+		mission.Status != database.MissionStatusActive &&
+		mission.Status != database.MissionStatusCompleting {
+		s.deferAssetHTTPTriage(key)
+		return
+	}
+	triageCtx, cancelTriage := context.WithCancel(ctx)
+	s.setAssetHTTPTriageCancel(target.ProjectID, cancelTriage)
+	defer func() {
+		s.clearAssetHTTPTriageCancel(target.ProjectID, cancelTriage)
+		cancelTriage()
+	}()
 	assets, err := s.db.ListAssetsNeedingHTTPTriage(
-		ctx,
+		triageCtx,
 		target.ProjectID,
 		target.OwnerUserID,
 		assetHTTPTriageLimit,
@@ -316,14 +334,18 @@ func (s *Service) runAssetHTTPTriageTarget(
 		s.deferAssetHTTPTriage(key)
 		return
 	}
-	err = s.runProjectAssetHTTPTriage(ctx, target.ProjectID, target.OwnerUserID, assets)
-	if err != nil && ctx.Err() == nil {
+	err = s.runProjectAssetHTTPTriage(triageCtx, target.ProjectID, target.OwnerUserID, assets)
+	if err != nil && ctx.Err() == nil && triageCtx.Err() == nil {
 		log.Printf(
 			"asset HTTP triage failed: project=%s assets=%d err=%v",
 			target.ProjectID,
 			len(assets),
 			err,
 		)
+	}
+	if err != nil && triageCtx.Err() != nil {
+		s.deferAssetHTTPTriage(key)
+		return
 	}
 	if err != nil {
 		s.recordAssetHTTPTriageResult(key, err)
@@ -334,7 +356,7 @@ func (s *Service) runAssetHTTPTriageTarget(
 		return
 	}
 	remaining, remainingErr := s.db.ListAssetsNeedingHTTPTriage(
-		ctx,
+		triageCtx,
 		target.ProjectID,
 		target.OwnerUserID,
 		assetHTTPTriageLimit,
@@ -473,6 +495,54 @@ func (s *Service) releaseAssetHTTPTriage(projectID string) {
 	s.assetTriageRunMu.Lock()
 	delete(s.assetTriageRuns, projectID)
 	s.assetTriageRunMu.Unlock()
+}
+
+func (s *Service) setAssetHTTPTriageCancel(projectID string, cancel context.CancelFunc) {
+	if s == nil || cancel == nil {
+		return
+	}
+	projectID = strings.TrimSpace(projectID)
+	if projectID == "" {
+		return
+	}
+	s.assetTriageRunMu.Lock()
+	if s.assetTriageCancels == nil {
+		s.assetTriageCancels = map[string]context.CancelFunc{}
+	}
+	s.assetTriageCancels[projectID] = cancel
+	s.assetTriageRunMu.Unlock()
+}
+
+func (s *Service) clearAssetHTTPTriageCancel(projectID string, cancel context.CancelFunc) {
+	if s == nil {
+		return
+	}
+	projectID = strings.TrimSpace(projectID)
+	s.assetTriageRunMu.Lock()
+	current := s.assetTriageCancels[projectID]
+	if current != nil && reflect.ValueOf(current).Pointer() == reflect.ValueOf(cancel).Pointer() {
+		delete(s.assetTriageCancels, projectID)
+	}
+	s.assetTriageRunMu.Unlock()
+}
+
+func (s *Service) CancelAssetHTTPTriage(projectID string) bool {
+	if s == nil {
+		return false
+	}
+	projectID = strings.TrimSpace(projectID)
+	if projectID == "" {
+		return false
+	}
+	s.assetTriageRunMu.Lock()
+	cancel := s.assetTriageCancels[projectID]
+	delete(s.assetTriageCancels, projectID)
+	s.assetTriageRunMu.Unlock()
+	if cancel == nil {
+		return false
+	}
+	cancel()
+	return true
 }
 
 func assetIntakeKey(kind, value string) string {

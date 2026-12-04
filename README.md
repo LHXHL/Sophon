@@ -344,6 +344,20 @@ Sophon 仅允许用于本公司、本组织拥有或明确控制的系统，以�
 
 ## 更新记录
 
+- 20261204:
+  - 新增长期 Mission 自主推进功能，支持项目级生命周期、事件驱动、暂停恢复、取消和确定性完成校验
+  - 新增 Mission 状态面板与事件查询接口，展示执行状态、等待原因和完成阻塞项
+  - 优化 Planner 协作机制，区分战略规划与增量规划，并统一资产、任务和资源调度
+  - 优化上下文连续性，历史摘要和 MissionState 进入受控上下文，同时保持不可信数据隔离
+  - 优化 Mission 完成判定，按项目整体检查 Trigger、Orchestration 和领域状态，降低并发误完成风险
+  - 优化 MissionEvent 消费与保留机制，Fast 和审计事件即时处理，已处理事件定期清理
+  - 加强后台进程管理，修复后台子进程漏回收和命令异常提示不清晰的问题
+  - 优化 Mission 状态稳定性，修复执行上下文覆盖 Mission 标识、生命周期和事件游标的问题
+- 20261203:
+  - Agent 与 Task Profile 改为 YAML 唯一配置来源，平台修改直接原子写入 YAML，不再需要修改数据库或重新编译
+  - 新增角色迁移、热加载、损坏 YAML 的数据库回退、YAML 历史版本和修改审计
+  - 主 Agent、Planner、Worker、漏洞复测、漏洞审核、漏洞编写和安全策略统一支持平台编辑
+  - Agent 管理页面显示实际 YAML 文件路径
 - 20261113: 新增智子分身功能、修复一些小bug
 - 20261122: 解耦系统 Agent 与业务角色，新增可选 Task Profile/方法包机制
 - 20261124:
@@ -709,6 +723,15 @@ This statement is not legal advice and does not replace a formal authorization d
 
 ## Changelog
 
+- 20261204:
+  - Added long-running autonomous Mission execution with project-level lifecycle, event-driven progress, pause/resume/cancel, and deterministic completion checks.
+  - Added a Mission status panel and event query API for lifecycle state, waiting reasons, and completion blockers.
+  - Improved Planner collaboration with strategic/incremental planning modes and unified asset, task, and resource scheduling.
+  - Improved context continuity by adding historical summaries and MissionState as isolated untrusted context.
+  - Improved Mission completion checks across project-wide triggers, orchestrations, and domain state to reduce stale or premature completion.
+  - Improved MissionEvent consumption and retention for Fast-mode and audit events.
+  - Strengthened background process management by fixing missed descendant cleanup and unclear command failure messages.
+  - Improved Mission state stability by preserving persisted Mission identity, lifecycle, and event cursors during context overlays.
 - 20261113: Added the Zhizi Clone feature and fixed minor bugs.
 - 20261122: Decoupled system Agents from business roles and added optional Task Profiles/method packs.
 - 20261124:

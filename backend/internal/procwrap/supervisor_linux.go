@@ -20,6 +20,7 @@ import (
 const (
 	descendantTerminateGrace = 300 * time.Millisecond
 	descendantKillGrace      = 3 * time.Second
+	mainExitSettleTime       = 50 * time.Millisecond
 )
 
 // RunSupervisor 作为单条命令的 subreaper，负责转发信号并回收整棵子进程树。
@@ -77,25 +78,43 @@ func superviseProcess(process *os.Process) int {
 
 	var mainStatus syscall.WaitStatus
 	mainExited := false
+	var mainExitAt time.Time
+	descendantsFound := false
 	var cleanupAt time.Time
 	var killAt time.Time
 
 	for {
 		noChildren := reapChildren(mainPID, &mainStatus, &mainExited)
 		now := time.Now()
-		if noChildren && mainExited {
-			return supervisorExitCode(mainStatus)
-		}
 		if noChildren && !mainExited {
 			fmt.Fprintln(os.Stderr, "目标命令未返回退出状态")
 			return 125
 		}
+		if mainExited && mainExitAt.IsZero() {
+			mainExitAt = now
+		}
 		if mainExited && cleanupAt.IsZero() {
 			cleanupAt = now.Add(descendantTerminateGrace)
-			signalDescendants(syscall.SIGTERM)
+			if signalDescendants(syscall.SIGTERM) > 0 {
+				descendantsFound = true
+			}
+		}
+		if noChildren && mainExited {
+			if now.Sub(mainExitAt) < mainExitSettleTime {
+				select {
+				case <-ticker.C:
+				}
+				continue
+			}
+			if descendantsFound {
+				fmt.Fprintln(os.Stderr, "命令主进程退出后仍有后台子进程，已终止整个进程组")
+			}
+			return supervisorExitCode(mainStatus)
 		}
 		if !cleanupAt.IsZero() && !now.Before(cleanupAt) && killAt.IsZero() {
-			signalDescendants(syscall.SIGKILL)
+			if signalDescendants(syscall.SIGKILL) > 0 {
+				descendantsFound = true
+			}
 			killAt = now.Add(descendantKillGrace)
 		}
 		if !killAt.IsZero() && !now.Before(killAt) {
@@ -106,7 +125,9 @@ func superviseProcess(process *os.Process) int {
 		select {
 		case received := <-signals:
 			if sig, ok := received.(syscall.Signal); ok {
-				signalDescendants(sig)
+				if signalDescendants(sig) > 0 {
+					descendantsFound = true
+				}
 			}
 			if cleanupAt.IsZero() {
 				cleanupAt = now.Add(time.Second)
@@ -142,10 +163,14 @@ func reapChildren(
 	}
 }
 
-func signalDescendants(sig syscall.Signal) {
+func signalDescendants(sig syscall.Signal) int {
+	signaled := 0
 	for _, pid := range descendantPIDs(os.Getpid(), make(map[int]bool)) {
-		_ = syscall.Kill(pid, sig)
+		if err := syscall.Kill(pid, sig); err == nil {
+			signaled++
+		}
 	}
+	return signaled
 }
 
 func descendantPIDs(pid int, seen map[int]bool) []int {

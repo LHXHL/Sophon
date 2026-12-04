@@ -674,6 +674,10 @@ export const useChatStore = defineStore('chat', {
       }
     },
     async selectConversation(conversationId: string) {
+      const sameActiveStream =
+        conversationId === this.currentConversationId &&
+        this.streaming &&
+        this.streamConversationId === conversationId
       if (conversationId !== this.currentConversationId) {
         this.detachActiveStream()
       }
@@ -702,10 +706,12 @@ export const useChatStore = defineStore('chat', {
       this.selectedProjectId = conversation?.projectId ?? ''
       this.agentMode = conversation?.executionLane === 'fast' ? 'fast' : 'deep'
       await this.ensureProjectOption(this.selectedProjectId)
-      this.responseText = ''
-      this.liveSteps = []
-      this.reasoningText = ''
-      this.liveReasoningByAgent = {}
+      if (!sameActiveStream) {
+        this.responseText = ''
+        this.liveSteps = []
+        this.reasoningText = ''
+        this.liveReasoningByAgent = {}
+      }
       this.pendingAttachments = []
       this.hitlEnabled = false
       this.hitlOverridden = false

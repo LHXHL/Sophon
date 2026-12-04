@@ -72,6 +72,9 @@ func memoryContentEqual(existing, incoming database.ProjectFact) bool {
 	if normalizeMemoryText(existing.Summary) != normalizeMemoryText(incoming.Summary) {
 		return false
 	}
+	if incoming.Confidence > 0 && existing.Confidence != incoming.Confidence {
+		return false
+	}
 	if body := normalizeMemoryText(incoming.Body); body != "" &&
 		body != normalizeMemoryText(existing.Body) {
 		return false
@@ -165,6 +168,16 @@ func (s *Service) consolidateFactWithKeyPolicy(
 	if existing != nil && existing.ValidTo.IsZero() {
 		if memoryContentEqual(*existing, source) {
 			_ = s.db.TouchProjectFact(ctx, existing.ID)
+			if database.ProjectFactLifecycleStatus(*existing) != database.ProjectFactLifecycleConfirmed {
+				if _, err := s.db.ReblockProjectHypothesesForInvalidDependency(
+					ctx,
+					existing.ProjectID,
+					existing.AssetID,
+					existing.Key,
+				); err != nil {
+					return memoryDecision{}, fmt.Errorf("重新评估失效事实的依赖任务失败: %w", err)
+				}
+			}
 			s.recordMemoryWrite(ctx, projectID, existing.ID, "NONE", "exact-key-identical",
 				existing.Key, source.Key, "", existing.Summary, source.Summary, source, 1)
 			return memoryDecision{
@@ -186,7 +199,6 @@ func (s *Service) consolidateFactWithKeyPolicy(
 			}, nil
 		}
 		source.ID = existing.ID
-		_ = s.db.RecordProjectFactVersion(ctx, *existing, "exact-key-changed")
 		if existing.Tainted && !source.Tainted {
 			// 污点保持粘性：旧内容仍可能残留在未覆盖字段中。
 			source.Tainted = true
@@ -238,7 +250,6 @@ func (s *Service) consolidateFactWithKeyPolicy(
 				}
 				source.ID = candidate.ID
 				source.Key = candidate.Key
-				_ = s.db.RecordProjectFactVersion(ctx, candidate, "semantic-merge")
 				if candidate.Tainted && !source.Tainted {
 					source.Tainted = true
 					source.TaintReason = candidate.TaintReason
@@ -427,6 +438,9 @@ func (s *Service) supersedeFact(
 	if replacement != nil {
 		replacementID = replacement.ID
 		after = replacement.Summary
+	}
+	if err := s.db.RecordProjectFactVersion(ctx, *old, "superseded"); err != nil {
+		return fmt.Errorf("保存事实失效前历史版本失败: %w", err)
 	}
 	if err := s.db.SupersedeProjectFact(ctx, old.ID, replacementID); err != nil {
 		return err

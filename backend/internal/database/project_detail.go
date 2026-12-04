@@ -36,6 +36,7 @@ type ProjectCounts struct {
 	Assets                 int   `json:"assets"`
 	Conversations          int   `json:"conversations"`
 	Vulnerabilities        int   `json:"vulnerabilities"`
+	TaskMemory             int   `json:"taskMemory"`
 	PromptTokens           int   `json:"promptTokens"`
 	CompletionTokens       int   `json:"completionTokens"`
 	TotalTokens            int   `json:"totalTokens"`
@@ -86,6 +87,7 @@ func (db *DB) ProjectSummary(
 		    AND LOWER(TRIM(kind)) IN ('domain', 'ip', 'url', 'source')`, &counts.Assets},
 		{`SELECT COUNT(*) FROM conversations WHERE project_id = ? AND kind <> 'asset_triage'`, &counts.Conversations},
 		{`SELECT COUNT(*) FROM vulnerabilities WHERE project_id = ?`, &counts.Vulnerabilities},
+		{`SELECT COUNT(DISTINCT task_key) FROM agent_task_memory WHERE project_id = ?`, &counts.TaskMemory},
 	}
 	for _, query := range queries {
 		if err := db.QueryRowContext(ctx, query.statement, projectID).Scan(query.target); err != nil {

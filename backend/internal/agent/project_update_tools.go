@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"strconv"
 	"strings"
 	"time"
@@ -178,6 +179,20 @@ func (s *Service) proveGoalTool() tool.BaseTool {
 			result, err := updater.InvokableRun(proofCtx, string(payload))
 			if err != nil {
 				return "", err
+			}
+			if _, eventErr := s.recordMissionEvent(
+				ctx,
+				"goal.proved",
+				"goal",
+				goal.ID,
+				map[string]interface{}{
+					"goalId":     goal.ID,
+					"evidenceId": evidence.ID,
+					"reason":     truncateProjectText(request.Reason, projectToolLongText),
+				},
+				"goal.proved:"+goal.ID+":"+evidence.ID,
+			); eventErr != nil {
+				log.Printf("agent: Goal MissionEvent 写入失败 goal=%s: %v", goal.ID, eventErr)
 			}
 			return fmt.Sprintf("%s\n已关联证据 %s -> Goal %s（proves）。", result, evidence.ID, goal.ID), nil
 		},

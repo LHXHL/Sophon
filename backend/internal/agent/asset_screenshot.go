@@ -1,24 +1,19 @@
 package agent
 
 import (
-	"bufio"
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"image/png"
 	"log"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"time"
 
 	"sophon/internal/database"
-	"sophon/internal/procwrap"
 	storagepkg "sophon/internal/storage"
 )
 
@@ -202,98 +197,63 @@ func (s *Service) captureAssetScreenshot(
 	ctx context.Context,
 	target database.AssetScreenshotTarget,
 ) (string, int64, error) {
+	runCtx, cancel := context.WithTimeout(ctx, assetScreenshotTimeout)
+	defer cancel()
+	screenshotBytes, err := s.captureScreenshotBytes(runCtx, target.URL)
+	if err != nil {
+		if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+			return "", 0, fmt.Errorf("截图超时（%s）", assetScreenshotTimeout)
+		}
+		return "", 0, err
+	}
+	if len(screenshotBytes) == 0 {
+		return "", 0, &assetScreenshotSkipError{reason: "empty_screenshot"}
+	}
+	return s.storeAssetScreenshotBytes(target, screenshotBytes)
+}
+
+func (s *Service) captureScreenshotBytes(ctx context.Context, targetURL string) ([]byte, error) {
+	if s != nil {
+		s.assetScreenshotMu.Lock()
+		capture := s.screenshotCapture
+		s.assetScreenshotMu.Unlock()
+		if capture != nil {
+			return capture(ctx, targetURL)
+		}
+	}
+	results, err := s.runEmbeddedHTTPX(ctx, []string{targetURL}, true)
+	if err != nil {
+		return nil, fmt.Errorf("启动内置截图引擎失败: %w", err)
+	}
+	for _, result := range results {
+		if len(result.ScreenshotBytes) > 0 {
+			return append([]byte(nil), result.ScreenshotBytes...), nil
+		}
+		if result.Err != nil {
+			return nil, fmt.Errorf("截图失败: %w", result.Err)
+		}
+		if strings.TrimSpace(result.Error) != "" {
+			return nil, fmt.Errorf("截图失败: %s", strings.TrimSpace(result.Error))
+		}
+	}
+	return nil, nil
+}
+
+func (s *Service) storeAssetScreenshotBytes(
+	target database.AssetScreenshotTarget,
+	screenshotBytes []byte,
+) (string, int64, error) {
 	storage := s.screenshotStorage()
 	if storage == nil {
 		return "", 0, fmt.Errorf("资产截图存储不可用")
 	}
-	root, err := storage.AssetScreenshotDir()
-	if err != nil {
-		return "", 0, err
-	}
-	if err := os.MkdirAll(root, 0o700); err != nil {
-		return "", 0, fmt.Errorf("创建截图目录失败: %w", err)
-	}
-	workDir, err := os.MkdirTemp(root, ".capture-*")
-	if err != nil {
-		return "", 0, fmt.Errorf("创建截图临时目录失败: %w", err)
-	}
-	defer os.RemoveAll(workDir)
-	homeDir := filepath.Join(workDir, "home")
-	if err := os.MkdirAll(homeDir, 0o700); err != nil {
-		return "", 0, fmt.Errorf("创建截图浏览器目录失败: %w", err)
-	}
-
-	binary, err := s.resolveScreenshotHTTPX(ctx)
-	if err != nil {
-		return "", 0, err
-	}
-	parsed, _ := url.Parse(strings.TrimSpace(target.URL))
-	hostRule := "MAP * ~NOTFOUND, EXCLUDE " + parsed.Hostname()
-	runCtx, cancel := context.WithTimeout(ctx, assetScreenshotTimeout)
-	defer cancel()
-	args := []string{
-		"-silent",
-		"-no-color",
-		"-disable-update-check",
-		"-u", target.URL,
-		"-t", "1",
-		"-rl", "1",
-		"-json",
-		"-ss",
-		"-system-chrome",
-		"-esb",
-		"-ehb",
-		"-no-screenshot-full-page",
-		"-st", "10",
-		"-sid", "1",
-		"-ho", "--host-resolver-rules=" + hostRule,
-		"-ho", "--disable-background-networking",
-		"-ho", "--disable-component-update",
-		"-ho", "--disable-sync",
-	}
-	cmd := procwrap.CommandContext(runCtx, binary, args...)
-	cmd.Dir = workDir
-	cmd.Env = s.screenshotEnvironment(homeDir)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	output, runErr := cmd.Output()
-	if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
-		return "", 0, fmt.Errorf("截图超时（%s）", assetScreenshotTimeout)
-	}
-	if runErr != nil {
-		return "", 0, fmt.Errorf("截图命令失败: %w", runErr)
-	}
-	source, err := screenshotPathFromHTTPXOutput(output, workDir)
-	if err != nil {
-		return "", 0, err
-	}
-	if source == "" {
-		searchRoot := filepath.Join(workDir, "output", "screenshot")
-		if info, statErr := os.Stat(searchRoot); statErr != nil || !info.IsDir() {
-			searchRoot = workDir
-		}
-		source, err = findScreenshotPNG(searchRoot)
-	}
-	if err != nil {
-		return "", 0, err
-	}
-	info, err := os.Stat(source)
-	if err != nil {
-		return "", 0, fmt.Errorf("读取截图文件失败: %w", err)
-	}
-	if info.Size() <= 0 {
+	if len(screenshotBytes) == 0 {
 		return "", 0, &assetScreenshotSkipError{reason: "empty_screenshot"}
 	}
-	if info.Size() > assetScreenshotMaxBytes {
+	if len(screenshotBytes) > assetScreenshotMaxBytes {
 		return "", 0, &assetScreenshotSkipError{reason: "截图超过 5 MB 限制"}
 	}
-	file, err := os.Open(source)
-	if err != nil {
-		return "", 0, fmt.Errorf("打开截图失败: %w", err)
-	}
-	imageConfig, decodeErr := png.DecodeConfig(file)
-	_ = file.Close()
+	imageConfig, decodeErr := png.DecodeConfig(bytes.NewReader(screenshotBytes))
 	if decodeErr != nil {
 		return "", 0, fmt.Errorf("截图不是有效 PNG: %w", decodeErr)
 	}
@@ -313,117 +273,10 @@ func (s *Service) captureAssetScreenshot(
 	if err := os.MkdirAll(filepath.Dir(absolutePath), 0o700); err != nil {
 		return "", 0, fmt.Errorf("创建资产截图目录失败: %w", err)
 	}
-	if err := os.Chmod(source, 0o600); err != nil {
-		return "", 0, fmt.Errorf("设置截图权限失败: %w", err)
-	}
-	if err := os.Rename(source, absolutePath); err != nil {
+	if err := os.WriteFile(absolutePath, screenshotBytes, 0o600); err != nil {
 		return "", 0, fmt.Errorf("保存截图失败: %w", err)
 	}
-	return relativePath, info.Size(), nil
-}
-
-func findScreenshotPNG(root string) (string, error) {
-	var matches []string
-	err := filepath.WalkDir(root, func(path string, entry os.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		if entry == nil || entry.IsDir() || entry.Type()&os.ModeSymlink != 0 {
-			return nil
-		}
-		if strings.EqualFold(filepath.Ext(entry.Name()), ".png") {
-			matches = append(matches, path)
-		}
-		return nil
-	})
-	if err != nil {
-		return "", fmt.Errorf("扫描截图输出失败: %w", err)
-	}
-	if len(matches) == 0 {
-		return "", fmt.Errorf("httpx 未生成截图文件")
-	}
-	if len(matches) > 1 {
-		return "", &assetScreenshotSkipError{reason: "httpx 生成了多个截图文件"}
-	}
-	return matches[0], nil
-}
-
-func screenshotPathFromHTTPXOutput(output []byte, workDir string) (string, error) {
-	scanner := bufio.NewScanner(bytes.NewReader(output))
-	scanner.Buffer(make([]byte, 4096), 1024*1024)
-	for scanner.Scan() {
-		var record struct {
-			ScreenshotPath string `json:"screenshot_path"`
-		}
-		if err := json.Unmarshal(scanner.Bytes(), &record); err != nil {
-			continue
-		}
-		value := strings.TrimSpace(record.ScreenshotPath)
-		if value == "" {
-			continue
-		}
-		realRoot, rootErr := filepath.EvalSymlinks(workDir)
-		realValue, valueErr := filepath.EvalSymlinks(value)
-		if rootErr != nil || valueErr != nil {
-			return "", fmt.Errorf("读取 httpx 截图路径失败")
-		}
-		relative, err := filepath.Rel(realRoot, realValue)
-		if err != nil || relative == ".." ||
-			strings.HasPrefix(relative, ".."+string(filepath.Separator)) ||
-			filepath.IsAbs(relative) {
-			return "", fmt.Errorf("httpx 返回了越界截图路径")
-		}
-		return realValue, nil
-	}
-	if err := scanner.Err(); err != nil {
-		return "", fmt.Errorf("解析 httpx JSON 输出失败: %w", err)
-	}
-	return "", nil
-}
-
-func (s *Service) resolveScreenshotHTTPX(ctx context.Context) (string, error) {
-	s.assetScreenshotMu.Lock()
-	if s.screenshotHTTPX != "" {
-		cached := s.screenshotHTTPX
-		s.assetScreenshotMu.Unlock()
-		return cached, nil
-	}
-	s.assetScreenshotMu.Unlock()
-
-	candidates := make([]string, 0, 4)
-	if configured := strings.TrimSpace(os.Getenv("SOPHON_HTTPX_PATH")); configured != "" {
-		candidates = append(candidates, configured)
-	}
-	if configPath := strings.TrimSpace(s.cfg.ConfigPath); configPath != "" {
-		candidates = append(candidates, filepath.Join(filepath.Dir(configPath), "thirdTools", "httpx"))
-	}
-	candidates = append(candidates, "/opt/sophon/thirdTools/httpx")
-	if path, err := exec.LookPath("httpx"); err == nil {
-		candidates = append(candidates, path)
-	}
-	for _, candidate := range candidates {
-		info, err := os.Stat(candidate)
-		if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o111 == 0 {
-			continue
-		}
-		verifyCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
-		command := exec.CommandContext(verifyCtx, candidate, "-version")
-		output, err := command.CombinedOutput()
-		cancel()
-		if err != nil {
-			continue
-		}
-		lower := strings.ToLower(string(output))
-		if !strings.Contains(lower, "httpx") &&
-			!strings.Contains(lower, "projectdiscovery") {
-			continue
-		}
-		s.assetScreenshotMu.Lock()
-		s.screenshotHTTPX = candidate
-		s.assetScreenshotMu.Unlock()
-		return candidate, nil
-	}
-	return "", fmt.Errorf("未找到可用的 ProjectDiscovery httpx")
+	return relativePath, int64(len(screenshotBytes)), nil
 }
 
 func (s *Service) screenshotEnvironment(workDir string) []string {

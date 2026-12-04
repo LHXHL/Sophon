@@ -1,0 +1,12 @@
+schema_version: 1
+id: system-report-agent
+kind: system_agent
+name: 报告规范
+description: 旧版报告规范
+prompt: 旧版报告规范 Prompt
+icon: "\U0001F4C4"
+default_mode: auto
+enabled: true
+mandatory: true
+editable: true
+disableable: false

@@ -1103,6 +1103,7 @@ func normalizeProjectWriteTools(values []string) []string {
 		"project_update_intent":        true,
 		"project_sync_graph":           true,
 		"project_plan_hypotheses":      true,
+		planningDecisionToolName:       true,
 		"project_start_hypothesis":     true,
 		"project_complete_hypothesis":  true,
 		"project_record_test":          true,
@@ -1929,14 +1930,18 @@ func formatMissionTargets(plan missionPlan) string {
 	return strings.Join(plan.PentestTargets, "、")
 }
 
-func mainAgentExecutionContext(plan missionPlan) string {
+func (s *Service) mainAgentExecutionContext(ctx context.Context, plan missionPlan) string {
 	var builder strings.Builder
 	builder.WriteString("\n\n【执行上下文】\n")
+	modeKey := "fast"
 	if plan.Coordinated {
-		builder.WriteString(mainAgentCoordinatedModeInstruction)
-	} else {
-		builder.WriteString(mainAgentFastModeInstruction)
+		modeKey = "coordinated"
 	}
+	modePrompt, err := s.systemAgentRuntimePrompt(ctx, SystemMainAgentID, modeKey)
+	if err != nil {
+		modePrompt = systemAgentPromptUnavailable(SystemMainAgentID + ".runtime_prompts." + modeKey)
+	}
+	builder.WriteString(modePrompt)
 	builder.WriteString("\n")
 	if objective := strings.TrimSpace(plan.Objective); objective != "" {
 		builder.WriteString("当前任务目标：")
@@ -1953,16 +1958,9 @@ func mainAgentExecutionContext(plan missionPlan) string {
 }
 
 func (s *Service) mainAgentInstruction(ctx context.Context) string {
-	instruction := s.systemAgentPrompt(
-		ctx,
-		SystemMainAgentID,
-		SystemMainAgentName,
-		mainAgentPrompt,
-	)
+	instruction := s.systemAgentPrompt(ctx, SystemMainAgentID, SystemMainAgentName)
 	if execution, ok := missionExecutionFromContext(ctx); ok {
-		instruction += mainAgentExecutionContext(
-			execution.Plan,
-		)
+		instruction += s.mainAgentExecutionContext(ctx, execution.Plan)
 	}
 	if agentPrompt := s.conversationSystemAgentPrompt(ctx); strings.TrimSpace(agentPrompt) != "" {
 		instruction = agentPrompt + "\n\n" + instruction
@@ -2000,7 +1998,6 @@ func (s *Service) conversationSystemAgentPrompt(ctx context.Context) string {
 			ctx,
 			SystemRetestAgentID,
 			SystemRetestAgentName,
-			retestAgentPrompt,
 		)
 	default:
 		return ""
@@ -2104,6 +2101,9 @@ func missionClarificationMessage(plan missionPlan) string {
 
 func missionToolAllowed(plan missionPlan, phase string, toolName string) bool {
 	name := strings.ToLower(strings.TrimSpace(toolName))
+	if isTaskMemoryToolName(name) {
+		return true
+	}
 	switch plan.Mode {
 	case missionModeClarify:
 		return false
@@ -2154,7 +2154,7 @@ func localAnalysisToolAllowed(name string) bool {
 	case "project_list", "project_get", "project_list_assets", "project_asset_card", "project_list_facts",
 		"project_record_fact", "project_record_audit", "project_list_findings", "project_get_finding", "project_report_finding",
 		"project_next_targets", "project_next_assets", "project_asset_closeout",
-		"project_plan_hypotheses", "project_list_hypotheses",
+		"project_plan_hypotheses", planningDecisionToolName, "project_list_hypotheses",
 		"project_start_hypothesis", "project_complete_hypothesis", "project_record_test",
 		"project_record_http_profiles",
 		"project_add_intent", "project_update_intent", "project_update_goal",
@@ -2169,6 +2169,9 @@ func localAnalysisToolAllowed(name string) bool {
 
 func mainCodeAuditCoordinatorToolAllowed(name string) bool {
 	name = strings.ToLower(strings.TrimSpace(name))
+	if isTaskMemoryToolName(name) {
+		return true
+	}
 	if name == pentToolPlanHypotheses || name == pentToolExecuteHypothesis ||
 		name == searchProjectHistoryToolName || name == discoverProjectSourcesToolName {
 		return true
@@ -2188,13 +2191,16 @@ func coordinatedMainToolAllowed(name string) bool {
 
 func plannerRoleToolAllowed(name string) bool {
 	name = strings.ToLower(strings.TrimSpace(name))
+	if isTaskMemoryToolName(name) {
+		return true
+	}
 	if name == plannerTodoListToolName || name == plannerTodoUpdateToolName {
 		return true
 	}
 	switch name {
-	case "project_plan_hypotheses", "project_plan_frontier", "read_artifact",
+	case planningDecisionToolName, projectMissionStateToolName, "project_plan_frontier", "read_artifact",
 		readSkillToolName, intelSearchToolName, internetSearchToolName,
-		"project_prove_goal", "project_insert_assets",
+		"project_insert_assets",
 		searchProjectHistoryToolName, discoverProjectSourcesToolName,
 		orchestratorControlToolName:
 		return true
@@ -2204,6 +2210,9 @@ func plannerRoleToolAllowed(name string) bool {
 
 func workerRoleToolAllowed(name string) bool {
 	name = strings.ToLower(strings.TrimSpace(name))
+	if isTaskMemoryToolName(name) {
+		return true
+	}
 	if !strings.HasPrefix(name, "project_") {
 		return true
 	}
@@ -2216,6 +2225,15 @@ func workerRoleToolAllowed(name string) bool {
 		return true
 	}
 	return coordinatedProjectReadToolAllowed(name)
+}
+
+func isTaskMemoryToolName(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case taskMemoryGetToolName, taskPlanUpdateToolName, taskCheckpointWriteToolName, taskFinalWriteToolName:
+		return true
+	default:
+		return false
+	}
 }
 
 func coordinatedProjectReadToolAllowed(name string) bool {

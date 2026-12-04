@@ -46,7 +46,7 @@ func normalizeAuditFactKeys(values []string) ([]string, error) {
 		value = strings.TrimPrefix(value, "fact:")
 		value = strings.TrimSpace(value)
 		if value == "" {
-			continue
+			return nil, fmt.Errorf("Fact key 不能为空")
 		}
 		key, err := normalizeProjectFactKey(value, "general", "")
 		if err != nil {
@@ -56,7 +56,7 @@ func normalizeAuditFactKeys(values []string) ([]string, error) {
 			return nil, fmt.Errorf("Fact key %q 必须使用受支持的分类前缀", value)
 		}
 		if seen[key] {
-			continue
+			return nil, fmt.Errorf("Fact key 重复: %s", key)
 		}
 		seen[key] = true
 		result = append(result, key)
@@ -150,6 +150,9 @@ func (s *Service) releaseDependentAuditHypotheses(
 	if triggerKey == "" {
 		return nil, nil
 	}
+	if !auditFactSatisfiesDependency(trigger) {
+		return nil, nil
+	}
 	blocked, err := s.db.ListDependencyBlockedProjectHypotheses(
 		ctx,
 		projectID,
@@ -227,16 +230,7 @@ func (s *Service) releaseDependentAuditHypotheses(
 }
 
 func auditFactSatisfiesDependency(fact database.ProjectFact) bool {
-	if strings.TrimSpace(fact.Key) == "" ||
-		strings.TrimSpace(fact.Evidence) == "" ||
-		strings.TrimSpace(fact.Body) == "" ||
-		fact.Confidence < minAuditDependencyFactConfidence ||
-		fact.Tainted ||
-		strings.TrimSpace(fact.ContradictedBy) != "" ||
-		strings.TrimSpace(fact.ConflictReason) != "" {
-		return false
-	}
-	return true
+	return database.ProjectFactLifecycleStatus(fact) == database.ProjectFactLifecycleConfirmed
 }
 
 func (s *Service) auditAuditDAG(

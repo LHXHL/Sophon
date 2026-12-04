@@ -36,6 +36,7 @@ interface ProjectCounts {
   assets: number
   conversations: number
   vulnerabilities: number
+  taskMemory: number
 }
 
 interface CoverageTarget {
@@ -67,6 +68,22 @@ interface ProjectCoverage {
   evidenceGapTargets?: CoverageTarget[]
 }
 
+interface MissionState {
+  mission?: {
+    id?: string
+    lifecycleStatus?: string
+    waitingReason?: string
+    lastEventSequence?: number
+    objective?: string
+  }
+  completion?: {
+    ready: boolean
+    outcome?: string
+    missingChecks?: string[]
+  }
+  warnings?: string[]
+}
+
 interface Fact {
   id: string
   assetId: string
@@ -80,6 +97,35 @@ interface Fact {
   confidence: number
   updatedAt: string
 }
+
+interface TaskMemoryPayload {
+  objective?: string
+  currentFocus?: string
+  completed?: string[]
+  evidence?: string[]
+  decisions?: string[]
+  blockers?: string[]
+  nextSteps?: string[]
+}
+
+interface TaskMemoryRecord {
+  id: string
+  projectId: string
+  taskType: 'main' | 'planner' | 'worker'
+  agentRole: string
+  taskKey: string
+  recordType: 'plan' | 'checkpoint' | 'final'
+  version: number
+  status: string
+  summary: string
+  payload?: TaskMemoryPayload
+  iteration?: number
+  sourceRef?: string
+  createdAt: string
+  updatedAt: string
+}
+
+type TaskMemoryRecordType = 'plan' | 'checkpoint' | 'final'
 
 interface GraphNode {
   id: string
@@ -233,6 +279,7 @@ const TABS = [
   { key: 'pending-intents', labelKey: 'project.tabPendingIntents', countKey: 'pendingIntents' },
   { key: 'evidence-gaps', labelKey: 'project.tabEvidenceGaps', countKey: 'evidenceGaps' },
   { key: 'facts', labelKey: 'project.tabFacts', countKey: 'facts' },
+  { key: 'task-memory', labelKey: 'project.tabTaskMemory', countKey: '' },
   { key: 'attack', labelKey: 'project.attackSteps', countKey: 'attackSteps' },
   { key: 'assets', labelKey: 'project.tabAssets', countKey: 'assets' },
   { key: 'conversations', labelKey: 'project.tabConversations', countKey: 'conversations' },
@@ -311,6 +358,8 @@ const route = useRoute()
 const projectId = String(route.params.id ?? '')
 let projectStatusTimer: number | undefined
 let projectStatusSequence = 0
+let projectStatusTicks = 0
+let missionBoardsLoading = false
 
 const project = ref<Project | null>(null)
 const scopeExpanded = ref(false)
@@ -324,6 +373,17 @@ const projectScopeNeedsToggle = computed(() => {
 })
 const counts = ref<ProjectCounts | null>(null)
 const coverage = ref<ProjectCoverage | null>(null)
+const missionState = ref<MissionState | null>(null)
+const missionLifecycle = computed(() => missionState.value?.mission?.lifecycleStatus?.trim() ?? '')
+const missionWaitingReason = computed(() => missionState.value?.mission?.waitingReason?.trim() ?? '')
+const missionBlockers = computed(() => (missionState.value?.completion?.missingChecks ?? []).slice(0, 3))
+const missionLifecycleLabel = computed(() => {
+  const key = `project.missionLifecycle.${missionLifecycle.value || 'unknown'}`
+  return t(key)
+})
+const coverageRateLabel = computed(() =>
+  coverage.value ? `${Math.round(coverage.value.fullCoverageRatio * 100)}%` : '--',
+)
 const pendingIntentTargets = computed(() =>
   (coverage.value?.pendingIntentTargets?.length
     ? coverage.value.pendingIntentTargets
@@ -365,6 +425,66 @@ const factTypeFilter = ref('')
 const factsTotal = ref(0)
 const factsPage = ref(1)
 const factsPageSize = ref(20)
+const taskMemoryItems = ref<TaskMemoryRecord[]>([])
+const taskMemoryTotal = ref(0)
+const taskMemoryPage = ref(1)
+const taskMemoryPageSize = ref(20)
+const taskMemoryLoading = ref(false)
+const taskMemorySelectedKey = ref('')
+const taskMemoryDetail = ref<{
+  plan?: TaskMemoryRecord
+  checkpoint?: TaskMemoryRecord
+  final?: TaskMemoryRecord
+} | null>(null)
+const taskMemoryHistory = ref<TaskMemoryRecord[]>([])
+const taskMemoryHistoryTotal = ref(0)
+const taskMemoryHistoryLoading = ref(false)
+const taskMemoryHistoryPageSize = 20
+const taskMemoryRecordMode = ref<TaskMemoryRecordType>('plan')
+const taskMemoryFilter = reactive({
+  query: '',
+  taskType: '',
+  status: '',
+})
+const taskMemoryRecordTabs = computed(() => [
+  {
+    key: 'plan' as const,
+    label: t('project.taskMemoryRecordPlan'),
+    record: taskMemoryDetail.value?.plan,
+  },
+  {
+    key: 'checkpoint' as const,
+    label: t('project.taskMemoryRecordCheckpoint'),
+    record: taskMemoryDetail.value?.checkpoint,
+  },
+  {
+    key: 'final' as const,
+    label: t('project.taskMemoryRecordFinal'),
+    record: taskMemoryDetail.value?.final,
+  },
+])
+const taskMemoryActiveRecord = computed(
+  () => taskMemoryRecordTabs.value.find((item) => item.key === taskMemoryRecordMode.value)?.record,
+)
+const taskMemoryHeaderRecord = computed(
+  () =>
+    taskMemoryDetail.value?.final ??
+    taskMemoryDetail.value?.checkpoint ??
+    taskMemoryDetail.value?.plan,
+)
+const taskMemoryActiveSections = computed(() => {
+  const payload = taskMemoryActiveRecord.value?.payload
+  if (!payload) {
+    return []
+  }
+  return [
+    { key: 'completed', label: t('project.taskMemoryCompleted'), values: payload.completed ?? [] },
+    { key: 'evidence', label: t('project.taskMemoryEvidence'), values: payload.evidence ?? [] },
+    { key: 'decisions', label: t('project.taskMemoryDecisions'), values: payload.decisions ?? [] },
+    { key: 'blockers', label: t('project.taskMemoryBlockers'), values: payload.blockers ?? [] },
+    { key: 'nextSteps', label: t('project.taskMemoryNextSteps'), values: payload.nextSteps ?? [] },
+  ].filter((section) => section.values.length > 0)
+})
 const evidenceGapItems = ref<EvidenceGap[]>([])
 const evidenceGapResultTotal = ref(0)
 const evidenceGapPage = ref(1)
@@ -579,6 +699,17 @@ async function loadCoverage() {
   }
 }
 
+async function loadMissionState() {
+  if (!projectId) {
+    return
+  }
+  try {
+    missionState.value = await apiGet<MissionState>(`/projects/${projectId}/mission`)
+  } catch {
+    missionState.value = null
+  }
+}
+
 async function loadGraphData(scope: 'chain' | 'full') {
   const requestId = ++graphRequestId
   const query = new URLSearchParams()
@@ -600,7 +731,15 @@ async function loadGraphData(scope: 'chain' | 'full') {
 }
 
 async function loadMissionBoards() {
-  await loadCoverage()
+  if (missionBoardsLoading) {
+    return
+  }
+  missionBoardsLoading = true
+  try {
+    await Promise.all([loadCoverage(), loadMissionState()])
+  } finally {
+    missionBoardsLoading = false
+  }
 }
 
 async function loadAllAssetHTTPProfiles() {
@@ -851,6 +990,164 @@ function changeFactsPageSize(size: number) {
   void loadFacts()
 }
 
+function taskMemoryAgentLabel(taskType: string) {
+  switch (taskType) {
+    case 'main':
+      return t('project.taskMemoryTypeMain')
+    case 'planner':
+      return t('project.taskMemoryTypePlanner')
+    case 'worker':
+      return t('project.taskMemoryTypeWorker')
+    default:
+      return taskType || '-'
+  }
+}
+
+function taskMemoryStatusLabel(status: string) {
+  switch (status) {
+    case 'active':
+      return t('project.taskMemoryStatusActive')
+    case 'completed':
+      return t('project.taskMemoryStatusCompleted')
+    case 'failed':
+      return t('project.taskMemoryStatusFailed')
+    case 'blocked':
+      return t('project.taskMemoryStatusBlocked')
+    default:
+      return status || '-'
+  }
+}
+
+function taskMemoryRecordLabel(recordType: string) {
+  switch (recordType) {
+    case 'plan':
+      return t('project.taskMemoryRecordPlan')
+    case 'checkpoint':
+      return t('project.taskMemoryRecordCheckpoint')
+    case 'final':
+      return t('project.taskMemoryRecordFinal')
+    default:
+      return recordType || '-'
+  }
+}
+
+function taskMemoryKeyTail(taskKey: string) {
+  return taskKey.replace(/^(main|planner|worker):/, '') || taskKey
+}
+
+function selectTaskMemoryRecord(recordType: TaskMemoryRecordType) {
+  taskMemoryRecordMode.value = recordType
+}
+
+async function loadTaskMemory() {
+  if (!projectId) {
+    return
+  }
+  taskMemoryLoading.value = true
+  const offset = (taskMemoryPage.value - 1) * taskMemoryPageSize.value
+  const query = new URLSearchParams({
+    limit: String(taskMemoryPageSize.value),
+    offset: String(offset),
+  })
+  if (taskMemoryFilter.query.trim()) {
+    query.set('query', taskMemoryFilter.query.trim())
+  }
+  if (taskMemoryFilter.taskType) {
+    query.set('taskType', taskMemoryFilter.taskType)
+  }
+  if (taskMemoryFilter.status) {
+    query.set('status', taskMemoryFilter.status)
+  }
+  try {
+    const response = await apiGet<PageResponse<TaskMemoryRecord>>(
+      `/projects/${projectId}/task-memory?${query.toString()}`,
+    )
+    taskMemoryItems.value = response.items ?? []
+    taskMemoryTotal.value = response.total ?? taskMemoryItems.value.length
+  } finally {
+    taskMemoryLoading.value = false
+  }
+}
+
+function applyTaskMemoryFilters() {
+  taskMemoryPage.value = 1
+  void loadTaskMemory()
+}
+
+function changeTaskMemoryPage(page: number) {
+  taskMemoryPage.value = page
+  void loadTaskMemory()
+}
+
+function changeTaskMemoryPageSize(size: number) {
+  taskMemoryPageSize.value = size
+  taskMemoryPage.value = 1
+  void loadTaskMemory()
+}
+
+async function openTaskMemory(item: TaskMemoryRecord) {
+  const taskKey = item.taskKey
+  taskMemorySelectedKey.value = taskKey
+  taskMemoryDetail.value = null
+  taskMemoryHistory.value = []
+  taskMemoryHistoryTotal.value = 0
+  taskMemoryHistoryLoading.value = false
+  taskMemoryRecordMode.value = 'plan'
+  const encoded = encodeURIComponent(taskKey)
+  const [detail, history] = await Promise.all([
+    apiGet<{
+      taskKey: string
+      plan?: TaskMemoryRecord
+      checkpoint?: TaskMemoryRecord
+      final?: TaskMemoryRecord
+    }>(`/projects/${projectId}/task-memory/${encoded}`),
+    apiGet<PageResponse<TaskMemoryRecord>>(
+      `/projects/${projectId}/task-memory/${encoded}/history?limit=${taskMemoryHistoryPageSize}&offset=0`,
+    ),
+  ])
+  if (taskMemorySelectedKey.value !== taskKey) {
+    return
+  }
+  taskMemoryDetail.value = {
+    plan: detail.plan,
+    checkpoint: detail.checkpoint,
+    final: detail.final,
+  }
+  taskMemoryRecordMode.value = detail.final ? 'final' : detail.checkpoint ? 'checkpoint' : 'plan'
+  taskMemoryHistory.value = history.items ?? []
+  taskMemoryHistoryTotal.value = history.total ?? taskMemoryHistory.value.length
+}
+
+async function loadMoreTaskMemoryHistory() {
+  if (!taskMemorySelectedKey.value || taskMemoryHistoryLoading.value) {
+    return
+  }
+  const taskKey = taskMemorySelectedKey.value
+  taskMemoryHistoryLoading.value = true
+  try {
+    const encoded = encodeURIComponent(taskKey)
+    const response = await apiGet<PageResponse<TaskMemoryRecord>>(
+      `/projects/${projectId}/task-memory/${encoded}/history?limit=${taskMemoryHistoryPageSize}&offset=${taskMemoryHistory.value.length}`,
+    )
+    if (taskMemorySelectedKey.value !== taskKey) {
+      return
+    }
+    taskMemoryHistory.value.push(...(response.items ?? []))
+    taskMemoryHistoryTotal.value = response.total ?? taskMemoryHistory.value.length
+  } finally {
+    taskMemoryHistoryLoading.value = false
+  }
+}
+
+function closeTaskMemoryDetail() {
+  taskMemorySelectedKey.value = ''
+  taskMemoryDetail.value = null
+  taskMemoryHistory.value = []
+  taskMemoryHistoryTotal.value = 0
+  taskMemoryHistoryLoading.value = false
+  taskMemoryRecordMode.value = 'plan'
+}
+
 async function loadEvidenceGaps() {
   const offset = (evidenceGapPage.value - 1) * evidenceGapPageSize.value
   const query = new URLSearchParams({
@@ -972,6 +1269,8 @@ async function loadTab() {
     }
     if (activeTab.value === 'facts') {
       await loadFacts()
+    } else if (activeTab.value === 'task-memory') {
+      await loadTaskMemory()
     } else if (activeTab.value === 'attack') {
       await loadGraphData(graphScope.value)
     } else if (activeTab.value === 'pending-intents') {
@@ -1022,6 +1321,9 @@ function countValue(tab: (typeof TABS)[number]) {
   }
   if (tab.key === 'assets') {
     return assetOverviewTotal.value || counts.value?.assets || 0
+  }
+  if (tab.key === 'task-memory') {
+    return taskMemoryTotal.value || counts.value?.taskMemory || 0
   }
   return counts.value?.[tab.countKey as keyof ProjectCounts] ?? 0
 }
@@ -1635,6 +1937,10 @@ onMounted(async () => {
       if (sequence === projectStatusSequence) {
         project.value = refreshed
       }
+      projectStatusTicks += 1
+      if (projectStatusTicks % 6 === 0) {
+        void loadMissionBoards()
+      }
     } catch {
       // 状态轮询失败不覆盖当前已加载的项目详情。
     }
@@ -1718,15 +2024,21 @@ onUnmounted(() => {
     <div v-if="error" class="alert error project-alert">{{ error }}</div>
     <div v-if="notice" class="alert ok project-alert">{{ notice }}</div>
 
-    <section v-if="coverage" class="coverage-panel project-mission-panel">
+    <section v-if="coverage || missionState" class="coverage-panel project-mission-panel">
       <header class="coverage-head">
         <div>
           <span class="project-code">01 // MISSION COVERAGE</span>
           <h2>{{ t('project.missionStatus') }}</h2>
+          <div v-if="missionLifecycle" class="mission-lifecycle-line">
+            <span class="mission-lifecycle-badge" :class="`is-${missionLifecycle}`">
+              {{ missionLifecycleLabel }}
+            </span>
+            <small v-if="missionWaitingReason">{{ missionWaitingReason }}</small>
+          </div>
         </div>
-        <span class="coverage-rate">{{ Math.round(coverage.fullCoverageRatio * 100) }}%</span>
+        <span class="coverage-rate">{{ coverageRateLabel }}</span>
       </header>
-      <div class="coverage-body">
+      <div v-if="coverage" class="coverage-body">
         <div class="coverage-progress">
           <div class="coverage-bar">
             <i :style="{ width: `${Math.round(coverage.fullCoverageRatio * 100)}%` }"></i>
@@ -1761,6 +2073,12 @@ onUnmounted(() => {
             <strong>{{ coverage.assetsTotal }}</strong>
           </span>
         </div>
+      </div>
+      <div v-if="missionBlockers.length && !missionState?.completion?.ready" class="mission-completion-blockers">
+        <span>{{ t('project.missionCompletionBlocked') }}</span>
+        <ul>
+          <li v-for="item in missionBlockers" :key="item">{{ item }}</li>
+        </ul>
       </div>
       <div v-if="false" class="mission-workboards">
         <section class="mission-workboard mission-workboard-intents">
@@ -1917,6 +2235,10 @@ onUnmounted(() => {
           </template>
           <template v-else-if="tab.key === 'facts'">
             <path d="M5 4h14v16H5zM8 8h8M8 12h8M8 16h5" />
+          </template>
+          <template v-else-if="tab.key === 'task-memory'">
+            <path d="M6 3h9l4 4v14H6zM15 3v5h4" />
+            <path d="M9 12h6M9 16h4" />
           </template>
           <template v-else-if="tab.key === 'attack'">
             <circle cx="5" cy="12" r="2" />
@@ -2321,6 +2643,193 @@ onUnmounted(() => {
           </div>
         </section>
       </div>
+    </section>
+
+    <section v-if="activeTab === 'task-memory'" class="panel task-memory-panel">
+      <header class="panel-header">
+        <h2>{{ t('project.tabTaskMemory') }}</h2>
+        <span class="panel-hint">{{ t('project.taskMemoryHint') }}</span>
+      </header>
+      <div class="task-memory-filters">
+        <input
+          v-model.trim="taskMemoryFilter.query"
+          :placeholder="t('project.taskMemorySearchPlaceholder')"
+          @keyup.enter="applyTaskMemoryFilters"
+        />
+        <select v-model="taskMemoryFilter.taskType" @change="applyTaskMemoryFilters">
+          <option value="">{{ t('project.taskMemoryAllTypes') }}</option>
+          <option value="main">{{ t('project.taskMemoryTypeMain') }}</option>
+          <option value="planner">{{ t('project.taskMemoryTypePlanner') }}</option>
+          <option value="worker">{{ t('project.taskMemoryTypeWorker') }}</option>
+        </select>
+        <select v-model="taskMemoryFilter.status" @change="applyTaskMemoryFilters">
+          <option value="">{{ t('project.taskMemoryAllStatus') }}</option>
+          <option value="active">{{ t('project.taskMemoryStatusActive') }}</option>
+          <option value="completed">{{ t('project.taskMemoryStatusCompleted') }}</option>
+          <option value="failed">{{ t('project.taskMemoryStatusFailed') }}</option>
+          <option value="blocked">{{ t('project.taskMemoryStatusBlocked') }}</option>
+        </select>
+        <button class="button compact" type="button" @click="applyTaskMemoryFilters">
+          {{ t('common.query') }}
+        </button>
+      </div>
+      <p v-if="taskMemoryLoading" class="empty-cell">{{ t('common.loading') }}</p>
+      <div v-else-if="taskMemoryItems.length" class="task-memory-workspace">
+        <aside class="task-memory-list-pane">
+          <header class="task-memory-list-header">
+            <span>{{ t('project.taskMemoryTaskCount', { count: taskMemoryTotal }) }}</span>
+            <small>{{ t('project.taskMemoryPageCount', {
+              page: taskMemoryPage,
+              pages: Math.max(1, Math.ceil(taskMemoryTotal / taskMemoryPageSize)),
+            }) }}</small>
+          </header>
+          <div class="task-memory-list">
+            <button
+              v-for="item in taskMemoryItems"
+              :key="item.id"
+              class="task-memory-card"
+              :class="[
+                `tone-${item.status}`,
+                { active: taskMemorySelectedKey === item.taskKey },
+              ]"
+              type="button"
+              @click="openTaskMemory(item)"
+            >
+              <header>
+                <span class="task-memory-agent" :class="`type-${item.taskType}`">
+                  <i></i>
+                  {{ taskMemoryAgentLabel(item.taskType) }}
+                </span>
+                <em :class="`tone-${item.status}`">{{ taskMemoryStatusLabel(item.status) }}</em>
+              </header>
+              <strong :title="item.taskKey">{{ taskMemoryKeyTail(item.taskKey) }}</strong>
+              <p :title="item.summary">{{ item.summary || '-' }}</p>
+              <footer>
+                <span>{{ taskMemoryRecordLabel(item.recordType) }}</span>
+                <span>v{{ item.version }}</span>
+                <time>{{ formatTime(item.updatedAt) }}</time>
+              </footer>
+            </button>
+          </div>
+        </aside>
+
+        <div class="task-memory-detail-pane">
+          <section v-if="taskMemorySelectedKey && taskMemoryDetail" class="task-memory-detail">
+            <header class="task-memory-detail-header">
+              <div>
+                <span class="task-memory-detail-eyebrow">
+                  <span
+                    v-if="taskMemoryHeaderRecord"
+                    class="task-memory-agent"
+                    :class="`type-${taskMemoryHeaderRecord.taskType}`"
+                  >
+                    <i></i>{{ taskMemoryAgentLabel(taskMemoryHeaderRecord.taskType) }}
+                  </span>
+                </span>
+                <h3 :title="taskMemorySelectedKey">{{ taskMemoryKeyTail(taskMemorySelectedKey) }}</h3>
+                <div class="task-memory-detail-meta">
+                  <span>{{ formatTime(taskMemoryHeaderRecord?.updatedAt || '') }}</span>
+                  <span v-if="taskMemoryActiveRecord?.iteration">
+                    {{ t('project.taskMemoryIteration', { count: taskMemoryActiveRecord.iteration }) }}
+                  </span>
+                </div>
+              </div>
+              <button class="button compact" type="button" @click="closeTaskMemoryDetail">
+                {{ t('common.close') }}
+              </button>
+            </header>
+
+            <nav class="task-memory-record-tabs">
+              <button
+                v-for="tab in taskMemoryRecordTabs"
+                :key="tab.key"
+                type="button"
+                :disabled="!tab.record"
+                :class="{ active: taskMemoryRecordMode === tab.key }"
+                @click="selectTaskMemoryRecord(tab.key)"
+              >
+                <span>{{ tab.label }}</span>
+                <small>{{ tab.record ? `v${tab.record.version}` : '—' }}</small>
+              </button>
+            </nav>
+
+            <article v-if="taskMemoryActiveRecord" class="task-memory-snapshot">
+              <header>
+                <div>
+                  <small>{{ taskMemoryRecordLabel(taskMemoryActiveRecord.recordType) }}</small>
+                  <h4>{{ taskMemoryActiveRecord.summary }}</h4>
+                </div>
+                <em :class="`tone-${taskMemoryActiveRecord.status}`">
+                  {{ taskMemoryStatusLabel(taskMemoryActiveRecord.status) }}
+                </em>
+              </header>
+              <div class="task-memory-focus">
+                <section>
+                  <span>{{ t('project.taskMemoryObjective') }}</span>
+                  <p>{{ taskMemoryActiveRecord.payload?.objective || '-' }}</p>
+                </section>
+                <section>
+                  <span>{{ t('project.taskMemoryCurrentFocus') }}</span>
+                  <p>{{ taskMemoryActiveRecord.payload?.currentFocus || '-' }}</p>
+                </section>
+              </div>
+              <div v-if="taskMemoryActiveSections.length" class="task-memory-sections">
+                <section v-for="section in taskMemoryActiveSections" :key="section.key">
+                  <h5>{{ section.label }}</h5>
+                  <ul>
+                    <li v-for="(value, index) in section.values" :key="`${section.key}-${index}`">
+                      {{ value }}
+                    </li>
+                  </ul>
+                </section>
+              </div>
+            </article>
+            <p v-else class="task-memory-no-record">
+              {{ t('project.taskMemoryNoRecord') }}
+            </p>
+
+            <details class="task-memory-history">
+              <summary>
+                <span>{{ t('project.taskMemoryHistoryTitle') }}</span>
+                <b>{{ taskMemoryHistoryTotal }}</b>
+              </summary>
+              <div class="task-memory-history-list">
+                <article v-for="item in taskMemoryHistory" :key="item.id">
+                  <header>
+                    <strong>{{ taskMemoryRecordLabel(item.recordType) }} · v{{ item.version }}</strong>
+                    <span>{{ formatTime(item.createdAt) }}</span>
+                  </header>
+                  <p>{{ item.summary }}</p>
+                </article>
+                <button
+                  v-if="taskMemoryHistory.length < taskMemoryHistoryTotal"
+                  class="button compact task-memory-history-more"
+                  type="button"
+                  :disabled="taskMemoryHistoryLoading"
+                  @click="loadMoreTaskMemoryHistory"
+                >
+                  {{ taskMemoryHistoryLoading ? t('common.loading') : t('common.loadMore') }}
+                </button>
+              </div>
+            </details>
+          </section>
+          <div v-else class="task-memory-placeholder">
+            <span>TASK MEMORY</span>
+            <h3>{{ t('project.taskMemorySelectTitle') }}</h3>
+            <p>{{ t('project.taskMemorySelectHint') }}</p>
+          </div>
+        </div>
+      </div>
+      <p v-else class="empty-cell">{{ t('project.taskMemoryEmpty') }}</p>
+      <DataPagination
+        v-if="taskMemoryItems.length"
+        :total="taskMemoryTotal"
+        :page="taskMemoryPage"
+        :page-size="taskMemoryPageSize"
+        :total-pages="Math.ceil(taskMemoryTotal / taskMemoryPageSize)"
+        @page-change="changeTaskMemoryPage"
+        @page-size-change="changeTaskMemoryPageSize"
+      />
     </section>
 
     <section v-if="activeTab === 'attack'" class="panel">
@@ -4438,6 +4947,50 @@ onUnmounted(() => {
   font-size: 13px;
 }
 
+.mission-lifecycle-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  margin-top: 5px;
+}
+
+.mission-lifecycle-line small {
+  overflow: hidden;
+  color: var(--text-muted);
+  font-size: 9px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mission-lifecycle-badge {
+  flex: 0 0 auto;
+  padding: 2px 6px;
+  border: 1px solid var(--project-line);
+  border-radius: 3px;
+  color: var(--text-muted);
+  font-family: var(--mono);
+  font-size: 8px;
+  text-transform: uppercase;
+}
+
+.mission-lifecycle-badge.is-active,
+.mission-lifecycle-badge.is-completing {
+  border-color: color-mix(in srgb, var(--project-accent) 45%, var(--border));
+  color: var(--project-accent);
+}
+
+.mission-lifecycle-badge.is-completed {
+  border-color: color-mix(in srgb, var(--success, #3fa66b) 52%, var(--border));
+  color: var(--success, #3fa66b);
+}
+
+.mission-lifecycle-badge.is-failed,
+.mission-lifecycle-badge.is-cancelled {
+  border-color: color-mix(in srgb, var(--danger, #e05d44) 52%, var(--border));
+  color: var(--danger, #e05d44);
+}
+
 .project-code {
   color: var(--project-accent);
   font-family: var(--mono);
@@ -4521,6 +5074,37 @@ onUnmounted(() => {
 
 .coverage-signals span.is-warning strong {
   color: var(--danger, #e05d44);
+}
+
+.mission-completion-blockers {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+  padding: 8px 12px;
+  border-top: 1px solid var(--project-line);
+  color: var(--text-muted);
+  font-size: 9px;
+}
+
+.mission-completion-blockers > span {
+  flex: 0 0 auto;
+  color: var(--danger, #e05d44);
+  font-family: var(--mono);
+}
+
+.mission-completion-blockers ul {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.mission-completion-blockers li::before {
+  color: var(--project-accent);
+  content: "// ";
 }
 
 .project-mission-panel .coverage-targets {
@@ -5406,5 +5990,561 @@ onUnmounted(() => {
   display: flex;
   flex-wrap: wrap;
   gap: 5px;
+}
+
+.task-memory-panel .panel-header {
+  margin-bottom: 12px;
+}
+
+.task-memory-filters {
+  display: grid;
+  grid-template-columns: minmax(220px, 1fr) minmax(140px, 180px) minmax(140px, 180px) auto;
+  gap: 8px;
+  margin-bottom: 14px;
+}
+
+.task-memory-filters input,
+.task-memory-filters select {
+  min-width: 0;
+  height: 34px;
+  padding: 0 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  background: var(--field-bg);
+  color: var(--text-primary);
+}
+
+.task-memory-workspace {
+  display: grid;
+  grid-template-columns: minmax(280px, 340px) minmax(0, 1fr);
+  gap: 12px;
+  align-items: stretch;
+}
+
+.task-memory-list-pane,
+.task-memory-detail-pane {
+  min-width: 0;
+  border: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.task-memory-list-pane {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  max-height: 680px;
+}
+
+.task-memory-list-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-soft);
+}
+
+.task-memory-list-header span {
+  color: var(--text-secondary);
+  font-size: 11px;
+}
+
+.task-memory-list-header small {
+  color: var(--text-muted);
+  font-family: var(--mono);
+  font-size: 8px;
+}
+
+.task-memory-list {
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.task-memory-card {
+  position: relative;
+  display: grid;
+  grid-template-rows: auto auto minmax(30px, auto) auto;
+  gap: 6px;
+  width: 100%;
+  min-height: 112px;
+  padding: 11px 12px 9px 14px;
+  border: 0;
+  border-bottom: 1px solid var(--border);
+  border-left: 2px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  text-align: left;
+  cursor: pointer;
+}
+
+.task-memory-card:hover {
+  background: color-mix(in srgb, var(--accent) 4%, var(--surface));
+}
+
+.task-memory-card.active {
+  border-left-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 8%, var(--surface));
+}
+
+.task-memory-card.active::after {
+  position: absolute;
+  top: 13px;
+  right: 0;
+  width: 2px;
+  height: 22px;
+  background: var(--accent);
+  content: '';
+}
+
+.task-memory-card header,
+.task-memory-snapshot header,
+.task-memory-history article header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.task-memory-agent {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--text-muted);
+  font-family: var(--mono);
+  font-size: 8px;
+  text-transform: uppercase;
+}
+
+.task-memory-agent i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--text-muted);
+}
+
+.task-memory-agent.type-main i {
+  background: var(--accent);
+  box-shadow: 0 0 6px color-mix(in srgb, var(--accent) 70%, transparent);
+}
+
+.task-memory-agent.type-planner i {
+  background: var(--accent-strong);
+  box-shadow: 0 0 6px color-mix(in srgb, var(--accent-strong) 55%, transparent);
+}
+
+.task-memory-agent.type-worker i {
+  background: var(--success);
+  box-shadow: 0 0 6px color-mix(in srgb, var(--success) 50%, transparent);
+}
+
+.task-memory-card header em,
+.task-memory-snapshot header em {
+  padding: 1px 6px;
+  border: 1px solid var(--border);
+  border-radius: 2px;
+  font-family: var(--mono);
+  font-size: 8px;
+  font-style: normal;
+  line-height: 16px;
+  white-space: nowrap;
+}
+
+.task-memory-card header em.tone-active,
+.task-memory-snapshot header em.tone-active {
+  color: var(--accent-strong);
+  border-color: color-mix(in srgb, var(--accent-strong) 38%, var(--border));
+}
+
+.task-memory-card header em.tone-completed,
+.task-memory-snapshot header em.tone-completed {
+  color: var(--success);
+  border-color: color-mix(in srgb, var(--success) 38%, var(--border));
+}
+
+.task-memory-card header em.tone-failed,
+.task-memory-card header em.tone-blocked,
+.task-memory-snapshot header em.tone-failed,
+.task-memory-snapshot header em.tone-blocked {
+  color: var(--danger);
+  border-color: color-mix(in srgb, var(--danger) 40%, var(--border));
+}
+
+.task-memory-card strong {
+  overflow: hidden;
+  color: var(--text-primary);
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.task-memory-card p {
+  display: -webkit-box;
+  overflow: hidden;
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 10px;
+  line-height: 1.45;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.task-memory-card footer {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text-muted);
+  font-family: var(--mono);
+  font-size: 8px;
+}
+
+.task-memory-card footer span:first-child {
+  color: var(--accent-strong);
+}
+
+.task-memory-card footer time {
+  overflow: hidden;
+  margin-left: auto;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.task-memory-detail-pane {
+  min-height: 420px;
+}
+
+.task-memory-detail {
+  display: grid;
+  gap: 0;
+}
+
+.task-memory-detail-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 14px 16px 12px;
+  border-bottom: 1px solid var(--border);
+  background:
+    linear-gradient(90deg, color-mix(in srgb, var(--accent) 7%, transparent), transparent 42%),
+    var(--surface-soft);
+}
+
+.task-memory-detail-header > div {
+  min-width: 0;
+}
+
+.task-memory-detail-eyebrow {
+  display: flex;
+  align-items: center;
+  min-height: 16px;
+  margin-bottom: 5px;
+}
+
+.task-memory-detail-header h3 {
+  overflow: hidden;
+  margin: 0;
+  color: var(--text-primary);
+  font-family: var(--mono);
+  font-size: 14px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.task-memory-detail-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 5px;
+  color: var(--text-muted);
+  font-family: var(--mono);
+  font-size: 8px;
+}
+
+.task-memory-record-tabs {
+  display: flex;
+  gap: 0;
+  padding: 0 14px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.task-memory-record-tabs button {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 10px 12px 8px;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 10px;
+  cursor: pointer;
+}
+
+.task-memory-record-tabs button:hover:not(:disabled) {
+  color: var(--text-primary);
+}
+
+.task-memory-record-tabs button.active {
+  color: var(--accent-strong);
+  border-bottom-color: var(--accent);
+}
+
+.task-memory-record-tabs button:disabled {
+  opacity: 0.36;
+  cursor: default;
+}
+
+.task-memory-record-tabs small {
+  font-family: var(--mono);
+  font-size: 8px;
+}
+
+.task-memory-snapshot {
+  padding: 16px;
+}
+
+.task-memory-snapshot > header {
+  align-items: flex-start;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--border);
+}
+
+.task-memory-snapshot > header > div {
+  min-width: 0;
+}
+
+.task-memory-snapshot > header small {
+  color: var(--accent-strong);
+  font-family: var(--mono);
+  font-size: 8px;
+  text-transform: uppercase;
+}
+
+.task-memory-snapshot h4 {
+  margin: 5px 0 0;
+  color: var(--text-primary);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.5;
+}
+
+.task-memory-focus {
+  display: grid;
+  grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.1fr);
+  gap: 20px;
+  padding: 14px 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.task-memory-focus section,
+.task-memory-sections section {
+  min-width: 0;
+}
+
+.task-memory-focus span,
+.task-memory-sections h5 {
+  display: block;
+  margin: 0 0 6px;
+  color: var(--text-muted);
+  font-family: var(--mono);
+  font-size: 8px;
+  font-weight: 400;
+  text-transform: uppercase;
+}
+
+.task-memory-focus p {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 11px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
+.task-memory-sections {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0 24px;
+  padding-top: 2px;
+}
+
+.task-memory-sections section {
+  padding: 12px 0;
+  border-bottom: 1px solid color-mix(in srgb, var(--border) 72%, transparent);
+}
+
+.task-memory-sections ul {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.task-memory-sections li {
+  position: relative;
+  padding-left: 12px;
+  color: var(--text-secondary);
+  font-size: 10px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+.task-memory-sections li::before {
+  position: absolute;
+  top: 0.62em;
+  left: 0;
+  width: 4px;
+  height: 4px;
+  background: var(--accent);
+  content: '';
+}
+
+.task-memory-no-record,
+.task-memory-placeholder p {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 1.6;
+}
+
+.task-memory-no-record {
+  padding: 32px 16px;
+  text-align: center;
+}
+
+.task-memory-placeholder {
+  display: grid;
+  place-content: center;
+  min-height: 420px;
+  padding: 32px;
+  text-align: center;
+}
+
+.task-memory-placeholder span {
+  color: var(--accent-strong);
+  font-family: var(--mono);
+  font-size: 9px;
+  letter-spacing: 0.08em;
+}
+
+.task-memory-placeholder h3 {
+  margin: 8px 0 7px;
+  color: var(--text-primary);
+  font-size: 15px;
+}
+
+.task-memory-history {
+  margin: 0 16px 16px;
+  border-top: 1px solid var(--border);
+}
+
+.task-memory-history summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 0 9px;
+  color: var(--text-secondary);
+  cursor: pointer;
+  font-size: 11px;
+  list-style: none;
+}
+
+.task-memory-history summary::-webkit-details-marker {
+  display: none;
+}
+
+.task-memory-history summary::before {
+  margin-right: 7px;
+  color: var(--text-muted);
+  content: '+';
+  font-family: var(--mono);
+}
+
+.task-memory-history[open] summary::before {
+  content: '−';
+}
+
+.task-memory-history summary span {
+  margin-right: auto;
+}
+
+.task-memory-history summary b {
+  color: var(--text-muted);
+  font-family: var(--mono);
+  font-size: 9px;
+  font-weight: 400;
+}
+
+.task-memory-history-list {
+  padding: 0 0 12px 13px;
+}
+
+.task-memory-history article {
+  padding: 9px 0;
+  border-top: 1px solid color-mix(in srgb, var(--border) 72%, transparent);
+}
+
+.task-memory-history article header strong {
+  color: var(--text-secondary);
+  font-family: var(--mono);
+  font-size: 9px;
+  font-weight: 500;
+}
+
+.task-memory-history article header span {
+  color: var(--text-muted);
+  font-family: var(--mono);
+  font-size: 8px;
+}
+
+.task-memory-history p {
+  display: -webkit-box;
+  overflow: hidden;
+  margin: 5px 0 0;
+  color: var(--text-muted);
+  font-size: 9px;
+  line-height: 1.5;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.task-memory-history-more {
+  margin-top: 9px;
+}
+
+@media (max-width: 1100px) {
+  .task-memory-workspace {
+    grid-template-columns: 1fr;
+  }
+
+  .task-memory-list-pane {
+    max-height: 330px;
+  }
+}
+
+@media (max-width: 760px) {
+  .task-memory-filters {
+    grid-template-columns: 1fr;
+  }
+
+  .task-memory-focus,
+  .task-memory-sections {
+    grid-template-columns: 1fr;
+  }
+
+  .task-memory-detail-header {
+    flex-direction: column;
+  }
+
+  .task-memory-record-tabs {
+    overflow-x: auto;
+  }
+
+  .task-memory-record-tabs button {
+    flex: 0 0 auto;
+  }
 }
 </style>

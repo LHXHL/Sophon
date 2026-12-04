@@ -640,6 +640,31 @@ func (db *DB) migrate(ctx context.Context) error {
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_agent_planner_todos_conversation
 		 ON agent_planner_todos(conversation_id, updated_at DESC)`,
+		`CREATE TABLE IF NOT EXISTS agent_task_memory (
+				id TEXT PRIMARY KEY,
+				project_id TEXT NOT NULL,
+				owner_user_id TEXT NOT NULL,
+				conversation_id TEXT NOT NULL DEFAULT '',
+				task_type TEXT NOT NULL,
+				agent_role TEXT NOT NULL,
+				task_key TEXT NOT NULL,
+				record_type TEXT NOT NULL,
+				version INTEGER NOT NULL,
+				status TEXT NOT NULL DEFAULT 'active',
+				summary TEXT NOT NULL DEFAULT '',
+				payload_json TEXT NOT NULL DEFAULT '{}',
+				iteration INTEGER NOT NULL DEFAULT 0,
+				source_ref TEXT NOT NULL DEFAULT '',
+				created_at INTEGER NOT NULL,
+				updated_at INTEGER NOT NULL,
+				UNIQUE(project_id, task_key, record_type, version)
+			)`,
+		`CREATE INDEX IF NOT EXISTS idx_agent_task_memory_project
+			 ON agent_task_memory(project_id, updated_at DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_agent_task_memory_task
+			 ON agent_task_memory(project_id, task_key, record_type, version DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_agent_task_memory_conversation
+			 ON agent_task_memory(conversation_id, task_type, updated_at DESC)`,
 		`CREATE TABLE IF NOT EXISTS attachments (
 			id TEXT PRIMARY KEY,
 			conversation_id TEXT NOT NULL,
@@ -783,6 +808,55 @@ func (db *DB) migrate(ctx context.Context) error {
 			created_at INTEGER NOT NULL,
 			updated_at INTEGER NOT NULL
 		)`,
+		`CREATE TABLE IF NOT EXISTS missions (
+			id TEXT PRIMARY KEY,
+			project_id TEXT NOT NULL,
+			owner_user_id TEXT NOT NULL,
+			objective TEXT NOT NULL DEFAULT '',
+			status TEXT NOT NULL DEFAULT 'draft',
+			phase TEXT NOT NULL DEFAULT '',
+			version INTEGER NOT NULL DEFAULT 1,
+			last_event_sequence INTEGER NOT NULL DEFAULT 0,
+			budget_json TEXT NOT NULL DEFAULT '{}',
+			completion_policy_json TEXT NOT NULL DEFAULT '{}',
+			waiting_reason TEXT NOT NULL DEFAULT '',
+			last_progress_at INTEGER NOT NULL DEFAULT 0,
+			started_at INTEGER NOT NULL DEFAULT 0,
+			completed_at INTEGER NOT NULL DEFAULT 0,
+			created_at INTEGER NOT NULL,
+			updated_at INTEGER NOT NULL,
+			FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+		)`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_missions_active_project
+		 ON missions(project_id)
+		 WHERE status IN ('draft', 'active', 'waiting_user', 'waiting_resource', 'paused', 'completing')`,
+		`CREATE INDEX IF NOT EXISTS idx_missions_project
+		 ON missions(project_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_missions_owner_status
+		 ON missions(owner_user_id, status, updated_at DESC)`,
+		`CREATE TABLE IF NOT EXISTS mission_events (
+			id TEXT PRIMARY KEY,
+			mission_id TEXT NOT NULL,
+			sequence INTEGER NOT NULL,
+			mission_version INTEGER NOT NULL,
+			kind TEXT NOT NULL,
+			aggregate_type TEXT NOT NULL DEFAULT '',
+			aggregate_id TEXT NOT NULL DEFAULT '',
+			payload_json TEXT NOT NULL DEFAULT '{}',
+			dedupe_key TEXT NOT NULL DEFAULT '',
+			created_at INTEGER NOT NULL,
+			processed_at INTEGER NOT NULL DEFAULT 0,
+			FOREIGN KEY (mission_id) REFERENCES missions(id) ON DELETE CASCADE
+		)`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_mission_events_sequence
+		 ON mission_events(mission_id, sequence)`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_mission_events_dedupe
+		 ON mission_events(mission_id, dedupe_key)
+		 WHERE dedupe_key <> ''`,
+		`CREATE INDEX IF NOT EXISTS idx_mission_events_pending
+		 ON mission_events(mission_id, processed_at, sequence)`,
+		`CREATE INDEX IF NOT EXISTS idx_mission_events_processed_at
+		 ON mission_events(processed_at)`,
 		`CREATE TABLE IF NOT EXISTS project_facts (
 			id TEXT PRIMARY KEY,
 			project_id TEXT NOT NULL,
@@ -1017,6 +1091,69 @@ func (db *DB) migrate(ctx context.Context) error {
 		 ON asset_http_profiles(project_id, fingerprint)`,
 		`CREATE INDEX IF NOT EXISTS idx_asset_http_profiles_state
 		 ON asset_http_profiles(project_id, probe_state, updated_at DESC)`,
+		`CREATE TABLE IF NOT EXISTS http_probe_observations (
+				id TEXT PRIMARY KEY,
+				project_id TEXT NOT NULL,
+				asset_id TEXT NOT NULL,
+				owner_user_id TEXT NOT NULL,
+				probe_rule_version TEXT NOT NULL DEFAULT '',
+				input_url TEXT NOT NULL DEFAULT '',
+				final_url TEXT NOT NULL DEFAULT '',
+				status_code INTEGER NOT NULL DEFAULT 0,
+				title TEXT NOT NULL DEFAULT '',
+				content_type TEXT NOT NULL DEFAULT '',
+				server TEXT NOT NULL DEFAULT '',
+				technologies_json TEXT NOT NULL DEFAULT '[]',
+				header_sanitized TEXT NOT NULL DEFAULT '',
+				header_sha256 TEXT NOT NULL DEFAULT '',
+				body_preview TEXT NOT NULL DEFAULT '',
+				body_preview_truncated INTEGER NOT NULL DEFAULT 0,
+				body_sha256 TEXT NOT NULL DEFAULT '',
+				body_mmh3 TEXT NOT NULL DEFAULT '',
+				favicon_mmh3 TEXT NOT NULL DEFAULT '',
+				favicon_md5 TEXT NOT NULL DEFAULT '',
+				favicon_size INTEGER NOT NULL DEFAULT 0,
+				favicon_url TEXT NOT NULL DEFAULT '',
+				cert_subject TEXT NOT NULL DEFAULT '',
+				cert_issuer TEXT NOT NULL DEFAULT '',
+				cert_sans_json TEXT NOT NULL DEFAULT '[]',
+				cert_text TEXT NOT NULL DEFAULT '',
+				redirect_chain_json TEXT NOT NULL DEFAULT '[]',
+				response_bytes INTEGER NOT NULL DEFAULT 0,
+				created_at INTEGER NOT NULL
+			)`,
+		`CREATE INDEX IF NOT EXISTS idx_http_probe_observations_project
+			 ON http_probe_observations(project_id, created_at DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_http_probe_observations_project_asset
+			 ON http_probe_observations(project_id, asset_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_http_probe_observations_asset
+			 ON http_probe_observations(owner_user_id, asset_id, created_at DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_http_probe_observations_owner_time
+			 ON http_probe_observations(owner_user_id, created_at)`,
+		`CREATE TABLE IF NOT EXISTS asset_fingerprints (
+				id TEXT PRIMARY KEY,
+				project_id TEXT NOT NULL,
+				owner_user_id TEXT NOT NULL,
+				asset_id TEXT NOT NULL,
+				observation_id TEXT NOT NULL DEFAULT '',
+				fingerprint_name TEXT NOT NULL,
+				rule_version TEXT NOT NULL DEFAULT '',
+				category TEXT NOT NULL DEFAULT '',
+				priority INTEGER NOT NULL DEFAULT 0,
+				matched_fields_json TEXT NOT NULL DEFAULT '[]',
+				evidence_excerpt TEXT NOT NULL DEFAULT '',
+				rule_available INTEGER NOT NULL DEFAULT 1,
+				active INTEGER NOT NULL DEFAULT 1,
+				first_seen_at INTEGER NOT NULL,
+				last_seen_at INTEGER NOT NULL,
+				created_at INTEGER NOT NULL,
+				updated_at INTEGER NOT NULL,
+				UNIQUE(project_id, asset_id, fingerprint_name)
+			)`,
+		`CREATE INDEX IF NOT EXISTS idx_asset_fingerprints_asset
+			 ON asset_fingerprints(owner_user_id, asset_id, active, priority DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_asset_fingerprints_name
+			 ON asset_fingerprints(fingerprint_name, rule_available)`,
 		`CREATE TABLE IF NOT EXISTS vulnerabilities (
 				id TEXT PRIMARY KEY,
 				project_id TEXT NOT NULL DEFAULT '',
@@ -1337,6 +1474,92 @@ func (db *DB) migrate(ctx context.Context) error {
 			 ON project_test_results(project_id, asset_id, dimension, technique)`,
 		`CREATE INDEX IF NOT EXISTS idx_project_test_results_project
 			 ON project_test_results(project_id, status, updated_at DESC)`,
+		`CREATE TABLE IF NOT EXISTS agent_planning_scopes (
+				project_id TEXT NOT NULL,
+				scope_key TEXT NOT NULL,
+				version INTEGER NOT NULL DEFAULT 0,
+				lease_owner TEXT NOT NULL DEFAULT '',
+				lease_until INTEGER NOT NULL DEFAULT 0,
+				updated_at INTEGER NOT NULL,
+				PRIMARY KEY(project_id, scope_key),
+				FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+			)`,
+		`CREATE INDEX IF NOT EXISTS idx_agent_planning_scopes_lease
+			 ON agent_planning_scopes(lease_until)`,
+		`CREATE TABLE IF NOT EXISTS project_hypothesis_dedupe (
+				project_id TEXT NOT NULL,
+				dedupe_key TEXT NOT NULL,
+				hypothesis_id TEXT NOT NULL,
+				created_at INTEGER NOT NULL,
+				PRIMARY KEY(project_id, dedupe_key),
+				FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+			)`,
+		`CREATE TRIGGER IF NOT EXISTS trg_project_facts_planning_version_insert
+		 AFTER INSERT ON project_facts
+		 BEGIN
+			UPDATE agent_planning_scopes
+			SET version = version + 1,
+			    updated_at = CAST(strftime('%s','now') AS INTEGER)
+			WHERE project_id = NEW.project_id
+			  AND (scope_key = 'project:' || NEW.project_id
+			       OR (NEW.asset_id <> '' AND scope_key = 'asset:' || NEW.asset_id));
+		 END`,
+		`CREATE TRIGGER IF NOT EXISTS trg_project_facts_planning_version_update
+		 AFTER UPDATE ON project_facts
+		 BEGIN
+			UPDATE agent_planning_scopes
+			SET version = version + 1,
+			    updated_at = CAST(strftime('%s','now') AS INTEGER)
+			WHERE project_id = NEW.project_id
+			  AND (scope_key = 'project:' || NEW.project_id
+			       OR (NEW.asset_id <> '' AND scope_key = 'asset:' || NEW.asset_id));
+		 END`,
+		`CREATE TRIGGER IF NOT EXISTS trg_project_test_results_planning_version_insert
+		 AFTER INSERT ON project_test_results
+		 BEGIN
+			UPDATE agent_planning_scopes
+			SET version = version + 1,
+			    updated_at = CAST(strftime('%s','now') AS INTEGER)
+			WHERE project_id = NEW.project_id
+			  AND (scope_key = 'project:' || NEW.project_id
+			       OR (NEW.asset_id <> '' AND scope_key = 'asset:' || NEW.asset_id));
+		 END`,
+		`CREATE TRIGGER IF NOT EXISTS trg_project_test_results_planning_version_update
+		 AFTER UPDATE ON project_test_results
+		 BEGIN
+			UPDATE agent_planning_scopes
+			SET version = version + 1,
+			    updated_at = CAST(strftime('%s','now') AS INTEGER)
+			WHERE project_id = NEW.project_id
+			  AND (scope_key = 'project:' || NEW.project_id
+			       OR (NEW.asset_id <> '' AND scope_key = 'asset:' || NEW.asset_id));
+		 END`,
+		`CREATE TRIGGER IF NOT EXISTS trg_project_test_results_dedupe_delete
+		 AFTER DELETE ON project_test_results
+		 BEGIN
+			DELETE FROM project_hypothesis_dedupe
+			WHERE project_id = OLD.project_id AND hypothesis_id = OLD.id;
+		 END`,
+		`CREATE TRIGGER IF NOT EXISTS trg_project_graph_nodes_planning_version_insert
+		 AFTER INSERT ON project_graph_nodes
+		 BEGIN
+			UPDATE agent_planning_scopes
+			SET version = version + 1,
+			    updated_at = CAST(strftime('%s','now') AS INTEGER)
+			WHERE project_id = NEW.project_id
+			  AND (scope_key = 'project:' || NEW.project_id
+			       OR (NEW.asset_id <> '' AND scope_key = 'asset:' || NEW.asset_id));
+		 END`,
+		`CREATE TRIGGER IF NOT EXISTS trg_project_graph_nodes_planning_version_update
+		 AFTER UPDATE ON project_graph_nodes
+		 BEGIN
+			UPDATE agent_planning_scopes
+			SET version = version + 1,
+			    updated_at = CAST(strftime('%s','now') AS INTEGER)
+			WHERE project_id = NEW.project_id
+			  AND (scope_key = 'project:' || NEW.project_id
+			       OR (NEW.asset_id <> '' AND scope_key = 'asset:' || NEW.asset_id));
+		 END`,
 	}
 
 	for _, statement := range statements {
@@ -2013,6 +2236,9 @@ func (db *DB) migrate(ctx context.Context) error {
 			return err
 		}
 	}
+	if err := db.backfillProjectHypothesisDedupe(ctx); err != nil {
+		return fmt.Errorf("backfill project hypothesis dedupe: %w", err)
+	}
 	assetWorkColumns := map[string]string{
 		"focus_started_at": "ALTER TABLE project_asset_work ADD COLUMN focus_started_at INTEGER NOT NULL DEFAULT 0",
 	}
@@ -2279,6 +2505,9 @@ func (db *DB) migrate(ctx context.Context) error {
 		 WHERE confidence = 0 AND verification_state = 'unverified'`,
 	); err != nil {
 		return err
+	}
+	if _, err := db.BackfillProjectMissions(ctx); err != nil {
+		return fmt.Errorf("backfill project missions: %w", err)
 	}
 	return nil
 }

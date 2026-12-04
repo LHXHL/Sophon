@@ -26,6 +26,7 @@ interface AgentRole {
   kind?: 'system_agent' | 'task_profile'
   mandatory?: boolean
   editable?: boolean
+  sourcePath?: string
 }
 
 interface SkillItem {
@@ -158,7 +159,10 @@ async function load() {
   error.value = ''
   try {
     const roleResponse = await apiGet<{ items: AgentRole[] }>('/agent-roles?includeInternal=true')
-    roles.value = roleResponse.items ?? []
+    roles.value = (roleResponse.items ?? []).map((role) => ({
+      ...role,
+      skills: Array.isArray(role.skills) ? role.skills : [],
+    }))
     if (canReadSkills.value) {
       try {
         const skillResponse = await apiGet<{ items: SkillItem[] }>('/skills')
@@ -460,6 +464,10 @@ onMounted(load)
         <label>
           <span>{{ t('role.name') }}</span>
           <input v-model="draft.name" :disabled="draft.builtin" />
+        </label>
+        <label v-if="draft.sourcePath">
+          <span>{{ t('role.yamlSource') }}</span>
+          <input :value="draft.sourcePath" readonly />
         </label>
         <label>
           <span>{{ t('role.description') }}</span>

@@ -93,12 +93,15 @@ func normalizeToolCallArguments(arguments string) string {
 }
 
 func withTokenBudgetWarning(ctx context.Context, input []*schema.Message) []*schema.Message {
-	warning := runTokenBudgetFromContext(ctx).warningMessage()
-	if warning == "" {
+	budget := runTokenBudgetFromContext(ctx)
+	warnings := budget.warningMessages(ctx)
+	if len(warnings) == 0 {
 		return input
 	}
-	messages := make([]*schema.Message, 0, len(input)+1)
+	messages := make([]*schema.Message, 0, len(input)+len(warnings))
 	messages = append(messages, input...)
-	messages = append(messages, schema.UserMessage(warning))
+	for _, warning := range warnings {
+		messages = append(messages, schema.UserMessage(warning))
+	}
 	return messages
 }

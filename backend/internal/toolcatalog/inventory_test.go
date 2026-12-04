@@ -2,11 +2,14 @@ package toolcatalog
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"gopkg.in/yaml.v3"
 )
 
 func TestCatalogListsDefinitionsAndSources(t *testing.T) {
@@ -206,16 +209,19 @@ artifacts:
 
 func TestCatalogIncludesAllRepositoryToolDefinitions(t *testing.T) {
 	toolsDir := mergedRepositoryToolDir(t)
+	neutralizeToolDefinitionCommands(t, toolsDir)
+	t.Setenv("PATH", t.TempDir())
+	installRoot := t.TempDir()
 	items, err := New(
 		filepath.Join(toolsDir, "catalog"),
-		filepath.Join("..", "..", "..", "thirdTools"),
+		installRoot,
 		toolsDir,
 	).List(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(items) != 30 {
-		t.Fatalf("Tool Catalog 应包含 30 个工具定义，实际 %d", len(items))
+	if len(items) != 27 {
+		t.Fatalf("Tool Catalog 应包含 27 个工具定义，实际 %d", len(items))
 	}
 	installable := make(map[string]bool)
 	for _, item := range items {
@@ -224,16 +230,51 @@ func TestCatalogIncludesAllRepositoryToolDefinitions(t *testing.T) {
 		}
 	}
 	for _, name := range []string{
-		"suo5", "nuclei", "httpx", "katana", "naabu",
+		"suo5", "nuclei", "katana", "naabu",
 		"dirsearch", "urlfinder", "jadx_decompile", "ksubdomain",
-		"hydra", "wafw00f", "whatweb", "john", "impacket", "sqlmap",
+		"hydra", "wafw00f", "john", "impacket", "sqlmap",
 	} {
 		if !installable[name] {
 			t.Fatalf("工具 %s 应支持固定产物安装", name)
 		}
 	}
-	if len(installable) != 15 {
-		t.Fatalf("应有 15 个可安装工具，实际 %d", len(installable))
+	if len(installable) != 13 {
+		t.Fatalf("应有 13 个可安装工具，实际 %d", len(installable))
+	}
+}
+
+func neutralizeToolDefinitionCommands(t *testing.T, toolsDir string) {
+	t.Helper()
+	entries, err := os.ReadDir(toolsDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(strings.ToLower(entry.Name()), ".yaml") {
+			continue
+		}
+		path := filepath.Join(toolsDir, entry.Name())
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var header struct {
+			Name string `yaml:"name"`
+		}
+		if err := yaml.Unmarshal(raw, &header); err != nil {
+			t.Fatalf("解析测试工具定义失败 %s: %v", entry.Name(), err)
+		}
+		if strings.TrimSpace(header.Name) == "" {
+			continue
+		}
+		replacement := fmt.Sprintf(
+			"name: %q\ncommand: %q\nenabled: true\nshort_description: test\n",
+			header.Name,
+			"definitely-missing-catalog-"+header.Name,
+		)
+		if err := os.WriteFile(path, []byte(replacement), 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 

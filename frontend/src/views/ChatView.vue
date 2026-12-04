@@ -1730,6 +1730,17 @@ onMounted(async () => {
   const conversationId = String(route.query.conversationId ?? '')
   if (conversationId && conversationId !== chat.currentConversationId) {
     await chat.selectConversation(conversationId)
+  } else if (
+    chat.currentConversationId &&
+    currentConversation.value &&
+    (!chat.selectedProjectId ||
+      currentConversation.value.projectId === chat.selectedProjectId)
+  ) {
+    chat.startAgentEventStream(chat.currentConversationId)
+    await chat.loadAgentSessions()
+    if (!chat.streaming) {
+      await chat.loadLatestMessages()
+    }
   } else if (!conversationId && chat.selectedProjectId) {
     await ensureAgentConversations(chat.selectedProjectId, true)
   }

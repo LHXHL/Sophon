@@ -1,7 +1,10 @@
 package handler
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -9,6 +12,7 @@ import (
 	"time"
 
 	agentpkg "sophon/internal/agent"
+	agentrolepkg "sophon/internal/agentrole"
 	"sophon/internal/database"
 	"sophon/internal/middleware"
 	"sophon/internal/skillname"
@@ -19,6 +23,7 @@ import (
 type AgentRoleHandler struct {
 	db        *database.DB
 	skillsDir string
+	registry  *agentrolepkg.Registry
 }
 
 type agentRoleListItem struct {
@@ -39,6 +44,13 @@ func NewAgentRoleHandler(db *database.DB, skillsDir string) *AgentRoleHandler {
 	return &AgentRoleHandler{db: db, skillsDir: strings.TrimSpace(skillsDir)}
 }
 
+func (h *AgentRoleHandler) SetAgentRoleRegistry(registry *agentrolepkg.Registry) {
+	if h == nil {
+		return
+	}
+	h.registry = registry
+}
+
 type agentRoleRequest struct {
 	Name        string   `json:"name"`
 	Description string   `json:"description"`
@@ -52,7 +64,13 @@ type agentRoleRequest struct {
 func (h *AgentRoleHandler) List(c *gin.Context) {
 	onlyEnabled := strings.EqualFold(strings.TrimSpace(c.Query("enabled")), "true")
 	includeInternal := strings.EqualFold(strings.TrimSpace(c.Query("includeInternal")), "true")
-	roles, err := h.db.ListAgentRoles(c.Request.Context(), onlyEnabled)
+	var roles []database.AgentRole
+	var err error
+	if h.registry != nil {
+		roles, err = h.registry.List(c.Request.Context(), onlyEnabled)
+	} else {
+		roles, err = h.db.ListAgentRoles(c.Request.Context(), onlyEnabled)
+	}
 	if err != nil {
 		internalError(c, "list_agent_roles_failed", "读取角色失败")
 		return
@@ -60,20 +78,38 @@ func (h *AgentRoleHandler) List(c *gin.Context) {
 	systemItems := make([]agentRoleListItem, 0, 2)
 	items := make([]agentRoleListItem, 0, len(roles))
 	for _, role := range roles {
-		_, isSystem := agentpkg.SystemAgentDefinitionForRole(role)
+		_, isSystemDefinition := agentpkg.SystemAgentDefinitionForRole(role)
+		isSystem := role.Kind == agentrolepkg.KindSystemAgent || isSystemDefinition
 		if isSystem && !includeInternal {
 			continue
+		}
+		kind := role.Kind
+		if kind == "" {
+			kind = agentrolepkg.KindTaskProfile
+		}
+		if isSystem {
+			kind = agentrolepkg.KindSystemAgent
+		}
+		mandatory := role.Mandatory
+		editable := role.Editable
+		if role.Kind == agentrolepkg.KindSystemAgent {
+			// YAML 中的系统 Agent 元数据是运行时来源。
+		} else if !isSystemDefinition && role.Kind == "" {
+			mandatory = false
+			editable = true
+		} else if isSystemDefinition {
+			mandatory = !agentpkg.SystemAgentDisableableForRole(role)
+			editable = agentpkg.SystemAgentEditableForRole(role)
 		}
 		item := agentRoleListItem{
 			AgentRole: role,
 			Internal:  isSystem,
 			System:    isSystem,
-			Kind:      "task_profile",
-			Mandatory: isSystem && !agentpkg.SystemAgentDisableableForRole(role),
-			Editable:  agentpkg.SystemAgentEditableForRole(role),
+			Kind:      kind,
+			Mandatory: mandatory,
+			Editable:  editable,
 		}
 		if isSystem {
-			item.Kind = "system_agent"
 			systemItems = append(systemItems, item)
 		} else {
 			items = append(items, item)
@@ -110,6 +146,39 @@ func (h *AgentRoleHandler) Create(c *gin.Context) {
 	skills, err := h.normalizeSkillNames(request.Skills)
 	if err != nil {
 		badRequest(c, "invalid_agent_role", err.Error())
+		return
+	}
+	if h.registry != nil {
+		if existing, lookupErr := h.registry.GetByName(c.Request.Context(), name); lookupErr == nil &&
+			existing != nil {
+			badRequest(c, "agent_role_exists", "角色名称已存在")
+			return
+		} else if lookupErr != nil && !database.NoRows(lookupErr) {
+			internalError(c, "create_agent_role_failed", "读取角色失败")
+			return
+		}
+		role := database.AgentRole{
+			Name:        name,
+			Description: truncateRunes(request.Description, 200),
+			Prompt:      strings.TrimSpace(request.Prompt),
+			Icon:        truncateRunes(request.Icon, 8),
+			DefaultMode: defaultMode,
+			Skills:      skills,
+			Kind:        agentrolepkg.KindTaskProfile,
+			Enabled:     request.Enabled == nil || *request.Enabled,
+			Editable:    true,
+			Disableable: true,
+		}
+		created, createErr := h.registry.Create(c.Request.Context(), role)
+		if createErr != nil {
+			badRequest(c, "create_agent_role_failed", createErr.Error())
+			return
+		}
+		if cacheErr := h.db.UpsertAgentRole(c.Request.Context(), *created); cacheErr != nil {
+			log.Printf("agent role cache create failed role=%s: %v", created.ID, cacheErr)
+		}
+		h.auditRoleChange(c, user.ID, user.Username, "agent_role.create", *created, nil)
+		c.JSON(http.StatusCreated, created)
 		return
 	}
 	if existing, err := h.db.GetAgentRoleByName(c.Request.Context(), name); err == nil {
@@ -170,12 +239,23 @@ func (h *AgentRoleHandler) Update(c *gin.Context) {
 		unauthorized(c)
 		return
 	}
-	role, err := h.db.GetAgentRole(c.Request.Context(), c.Param("id"))
+	var role *database.AgentRole
+	var err error
+	if h.registry != nil {
+		role, err = h.registry.Get(c.Request.Context(), c.Param("id"))
+	} else {
+		role, err = h.db.GetAgentRole(c.Request.Context(), c.Param("id"))
+	}
 	if err != nil {
 		respondMutationError(c, err, "agent_role_not_found", "角色不存在", "update_agent_role_failed", "更新角色失败")
 		return
 	}
-	if _, isSystem := agentpkg.SystemAgentDefinitionForRole(*role); isSystem &&
+	if role.Kind == agentrolepkg.KindSystemAgent {
+		if !role.Editable {
+			badRequest(c, "system_agent_read_only", "系统 Agent 只能查看，不能编辑")
+			return
+		}
+	} else if _, isSystem := agentpkg.SystemAgentDefinitionForRole(*role); isSystem &&
 		!agentpkg.SystemAgentEditableForRole(*role) {
 		badRequest(c, "system_agent_read_only", "系统 Agent 只能查看，不能编辑")
 		return
@@ -212,12 +292,27 @@ func (h *AgentRoleHandler) Update(c *gin.Context) {
 	role.Icon = truncateRunes(request.Icon, 8)
 	role.Skills = skills
 	if request.Enabled != nil {
-		if _, isSystem := agentpkg.SystemAgentDefinitionForRole(*role); !isSystem ||
-			agentpkg.SystemAgentDisableableForRole(*role) {
+		_, isSystemDefinition := agentpkg.SystemAgentDefinitionForRole(*role)
+		if role.Kind != agentrolepkg.KindSystemAgent &&
+			(!isSystemDefinition || agentpkg.SystemAgentDisableableForRole(*role)) {
+			role.Enabled = *request.Enabled
+		} else if role.Kind == agentrolepkg.KindSystemAgent && role.Disableable {
 			role.Enabled = *request.Enabled
 		}
 	}
 	role.UpdatedAt = time.Now().UTC()
+	if h.registry != nil {
+		if err := h.registry.Update(c.Request.Context(), *role); err != nil {
+			badRequest(c, "update_agent_role_failed", err.Error())
+			return
+		}
+		if cacheErr := h.db.UpsertAgentRole(c.Request.Context(), *role); cacheErr != nil {
+			log.Printf("agent role cache update failed role=%s: %v", role.ID, cacheErr)
+		}
+		h.auditRoleChange(c, user.ID, user.Username, "agent_role.update", *role, nil)
+		c.Status(http.StatusNoContent)
+		return
+	}
 	if err := h.db.UpdateAgentRole(c.Request.Context(), *role); err != nil {
 		respondMutationError(c, err, "agent_role_not_found", "角色不存在", "update_agent_role_failed", "更新角色失败")
 		return
@@ -231,13 +326,32 @@ func (h *AgentRoleHandler) Delete(c *gin.Context) {
 		unauthorized(c)
 		return
 	}
-	role, err := h.db.GetAgentRole(c.Request.Context(), c.Param("id"))
+	var role *database.AgentRole
+	var err error
+	if h.registry != nil {
+		role, err = h.registry.Get(c.Request.Context(), c.Param("id"))
+	} else {
+		role, err = h.db.GetAgentRole(c.Request.Context(), c.Param("id"))
+	}
 	if err != nil {
 		respondMutationError(c, err, "agent_role_not_found", "角色不存在", "delete_agent_role_failed", "删除角色失败")
 		return
 	}
-	if _, isSystem := agentpkg.SystemAgentDefinitionForRole(*role); isSystem {
+	_, isSystemDefinition := agentpkg.SystemAgentDefinitionForRole(*role)
+	if role.Kind == agentrolepkg.KindSystemAgent || isSystemDefinition {
 		badRequest(c, "invalid_agent_role", "系统 Agent 不允许删除")
+		return
+	}
+	if h.registry != nil {
+		if err := h.registry.Disable(c.Request.Context(), role.ID); err != nil {
+			badRequest(c, "delete_agent_role_failed", err.Error())
+			return
+		}
+		if cacheErr := h.db.DeleteAgentRole(c.Request.Context(), role.ID); cacheErr != nil {
+			log.Printf("agent role cache delete failed role=%s: %v", role.ID, cacheErr)
+		}
+		h.auditRoleChange(c, user.ID, user.Username, "agent_role.disable", *role, nil)
+		c.Status(http.StatusNoContent)
 		return
 	}
 	if err := h.db.DeleteAgentRole(c.Request.Context(), role.ID); err != nil {
@@ -273,6 +387,39 @@ func (h *AgentRoleHandler) normalizeSkillNames(values []string) ([]string, error
 		}
 	}
 	return result, nil
+}
+
+func (h *AgentRoleHandler) auditRoleChange(
+	c *gin.Context,
+	userID string,
+	username string,
+	action string,
+	role database.AgentRole,
+	changeErr error,
+) {
+	if h == nil || h.db == nil {
+		return
+	}
+	sum := sha256.Sum256([]byte(strings.TrimSpace(role.Prompt)))
+	result := "success"
+	detail := fmt.Sprintf(
+		"role=%s kind=%s source=%s prompt_sha256=%s",
+		role.ID,
+		role.Kind,
+		role.SourcePath,
+		hex.EncodeToString(sum[:]),
+	)
+	if changeErr != nil {
+		result = "failed"
+		detail += " error=" + truncateRunes(changeErr.Error(), 300)
+	}
+	if err := h.db.AddAuditLog(c.Request.Context(), database.AuditLog{
+		UserID: userID, Username: username,
+		Action: action, ResourceType: "agent_role", ResourceID: role.ID,
+		Result: result, Detail: detail,
+	}); err != nil {
+		log.Printf("agent role audit failed role=%s action=%s: %v", role.ID, action, err)
+	}
 }
 
 func normalizeRoleDefaultMode(value string) (string, error) {

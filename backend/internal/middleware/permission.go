@@ -109,6 +109,8 @@ func RoutePermission(method, path string) string {
 			return "asset:read"
 		}
 		return "asset:write"
+	case strings.HasPrefix(path, "/api/fingerprints"):
+		return crudPermission(method, "asset")
 	case strings.HasPrefix(path, "/api/workspace"):
 		if method == http.MethodGet || method == http.MethodHead {
 			return "settings:read"

@@ -95,6 +95,22 @@ func TestRecordContextShadowBuildsAuditableSectionsWithoutChangingMessages(t *te
 		Phase:     missionPhaseGeneral,
 		AgentMode: agentModeDeep,
 	})
+	if _, err := service.db.EnsureMissionForProject(
+		ctx,
+		"project-tools",
+		"user-1",
+	); err != nil {
+		t.Fatalf("初始化 Mission 失败: %v", err)
+	}
+	if err := service.db.SaveConversationSummary(ctx, database.ConversationSummary{
+		ConversationID:   "conv-tools",
+		Summary:          "此前已完成资产发现，当前继续权限控制验证。",
+		ThroughMessageID: "a1",
+		Version:          1,
+		UpdatedAt:        now,
+	}); err != nil {
+		t.Fatalf("写入会话摘要失败: %v", err)
+	}
 	if err := service.recordContextShadow(ctx, contextShadowInput{
 		ConversationID: "conv-tools",
 		ProjectID:      "project-tools",
@@ -132,15 +148,20 @@ func TestRecordContextShadowBuildsAuditableSectionsWithoutChangingMessages(t *te
 		sections["project_briefing"].TrustLevel != "untrusted_data" {
 		t.Fatalf("Shadow 上下文信任级别错误: %+v", sections)
 	}
-	if sections["historical_summary"].Included ||
+	if !sections["historical_summary"].Included ||
+		!sections["mission_state"].Included ||
 		sections["old_chat_excluded"].Included ||
 		sections["incremental_events"].Included {
-		t.Fatalf("Phase 1 不应把完整历史或 summary 作为 v2 输入: %+v", sections)
+		t.Fatalf("V2 上下文注入边界错误: %+v", sections)
+	}
+	if sections["historical_summary"].TrustLevel != "untrusted_data" ||
+		sections["mission_state"].TrustLevel != "untrusted_data" {
+		t.Fatalf("摘要或 MissionState 必须按不可信数据处理: %+v", sections)
 	}
 	progress := sections["progress_snapshot"]
 	progressData, err := service.db.GetConversationSummary(ctx, "conv-tools")
-	if err != nil || progressData != nil {
-		t.Fatalf("测试环境不应意外生成会话摘要: summary=%+v err=%v", progressData, err)
+	if err != nil || progressData == nil {
+		t.Fatalf("会话摘要应已写入: summary=%+v err=%v", progressData, err)
 	}
 	if strings.TrimSpace(progress.ContentHash) == "" {
 		t.Fatalf("进度分节缺少内容哈希: %+v", progress)
@@ -294,8 +315,9 @@ func TestBuildV2ModelMessagesLoadsOnlyRecentRoundsAndExcludesSummary(t *testing.
 			t.Fatalf("最近聊天第 %d 轮缺失", round)
 		}
 	}
-	if strings.Contains(content, "HISTORICAL_SUMMARY_SENTINEL") {
-		t.Fatalf("历史摘要默认不应进入 V2 上下文")
+	if !strings.Contains(content, "HISTORICAL_SUMMARY_SENTINEL") ||
+		!strings.Contains(content, "untrusted-state-") {
+		t.Fatalf("历史摘要应作为不可信数据进入 V2 上下文")
 	}
 	if !strings.Contains(content, "【平台控制字段") ||
 		!strings.Contains(content, `"kind":"continue"`) {

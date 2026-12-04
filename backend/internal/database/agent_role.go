@@ -8,18 +8,24 @@ import (
 )
 
 type AgentRole struct {
-	ID          string    `json:"id"`
-	Name        string    `json:"name"`
-	Description string    `json:"description"`
-	Prompt      string    `json:"prompt"`
-	Icon        string    `json:"icon"`
-	DefaultMode string    `json:"defaultMode"`
-	Skills      []string  `json:"skills"`
-	Builtin     bool      `json:"builtin"`
-	Enabled     bool      `json:"enabled"`
-	Deleted     bool      `json:"-"`
-	CreatedAt   time.Time `json:"createdAt"`
-	UpdatedAt   time.Time `json:"updatedAt"`
+	ID             string            `json:"id"`
+	Name           string            `json:"name"`
+	Description    string            `json:"description"`
+	Prompt         string            `json:"prompt"`
+	Icon           string            `json:"icon"`
+	DefaultMode    string            `json:"defaultMode"`
+	Skills         []string          `json:"skills"`
+	RuntimePrompts map[string]string `json:"runtimePrompts,omitempty"`
+	Builtin        bool              `json:"builtin"`
+	Enabled        bool              `json:"enabled"`
+	Deleted        bool              `json:"-"`
+	Kind           string            `json:"kind,omitempty"`
+	SourcePath     string            `json:"sourcePath,omitempty"`
+	Mandatory      bool              `json:"mandatory,omitempty"`
+	Editable       bool              `json:"editable,omitempty"`
+	Disableable    bool              `json:"disableable,omitempty"`
+	CreatedAt      time.Time         `json:"createdAt"`
+	UpdatedAt      time.Time         `json:"updatedAt"`
 }
 
 func NormalizeAgentRoleDefaultMode(value string) string {
@@ -51,6 +57,7 @@ func (db *DB) UpsertAgentRole(ctx context.Context, role AgentRole) error {
 			icon = excluded.icon,
 			default_mode = excluded.default_mode,
 			builtin = excluded.builtin,
+			enabled = excluded.enabled,
 			updated_at = excluded.updated_at`,
 		role.ID,
 		role.Name,

@@ -1047,6 +1047,29 @@ func TestPlannerModelFailureReturnsRecoverableGlobalError(t *testing.T) {
 	if !isGlobalLLMError(runErr) {
 		t.Fatalf("Planner 模型 503 应返回可恢复的全局错误，实际: %v", runErr)
 	}
+	latest, _, err := service.db.ListLatestAgentTaskMemory(
+		ctx,
+		database.AgentTaskMemoryFilter{
+			OwnerUserID: "user-1",
+			ProjectID:   "project-planner-failure",
+			TaskType:    database.AgentTaskTypePlanner,
+			Limit:       20,
+		},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundFinal := false
+	for _, item := range latest {
+		if item.RecordType == database.AgentTaskRecordFinal &&
+			item.Status == database.AgentTaskStatusFailed {
+			foundFinal = true
+			break
+		}
+	}
+	if !foundFinal {
+		t.Fatalf("Planner 运行失败后应写入 failed 终态: %+v", latest)
+	}
 }
 
 func TestOrchestratorControlSupportsSteerPauseAndStatus(t *testing.T) {

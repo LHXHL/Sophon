@@ -4,6 +4,7 @@ import AssetView from '../views/AssetView.vue'
 import BusinessView from '../views/BusinessView.vue'
 import ChatView from '../views/ChatView.vue'
 import DashboardView from '../views/DashboardView.vue'
+import FingerprintView from '../views/FingerprintView.vue'
 import GovernanceView from '../views/GovernanceView.vue'
 import HomeView from '../views/HomeView.vue'
 import IntelCollectionView from '../views/IntelCollectionView.vue'
@@ -76,6 +77,12 @@ const router = createRouter({
       path: '/asset-management',
       name: 'asset-management',
       component: AssetView,
+      meta: { requiresAuth: true, permission: 'asset:read' },
+    },
+    {
+      path: '/asset-management/fingerprints',
+      name: 'fingerprint-management',
+      component: FingerprintView,
       meta: { requiresAuth: true, permission: 'asset:read' },
     },
     {

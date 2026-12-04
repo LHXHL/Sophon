@@ -73,18 +73,26 @@ func parseSubagentMCPScope(value string) []string {
 
 // subagentModeGuidance 把能力模式写进子 Agent 提示词，让模型知道被拒绝的边界，
 // 真正的权限判定仍然由 subagentToolDecision 在工具执行前完成。
-func subagentModeGuidance(ctx context.Context) string {
+func (s *Service) subagentModeGuidance(ctx context.Context) string {
 	info, ok := execctx.Subagent(ctx)
 	if !ok {
 		return ""
 	}
+	roleID := SystemDeepPathWorkerID
+	if strings.EqualFold(strings.TrimSpace(info.Kind), "planner") {
+		roleID = SystemDeepPathPlannerID
+	}
+	prompt, err := s.systemAgentRuntimePrompt(ctx, roleID, normalizeSubagentMode(info.Mode))
+	if err == nil && strings.TrimSpace(prompt) != "" {
+		return "\n\n" + prompt
+	}
 	switch normalizeSubagentMode(info.Mode) {
 	case subagentModeReadOnly:
-		return "\n\n能力模式：只读。只能查询、分析和读取，禁止修改本地文件、项目数据或对目标发起主动测试；被拒绝的工具不要绕过，改为在结论中说明。"
+		return "\n\n【系统配置错误】当前子 Agent 缺少 read_only 运行时 Prompt，平台拒绝执行主动测试；请检查 roles/system。"
 	case subagentModeReadWrite:
-		return "\n\n能力模式：可写。可以读写自己的工作区并写回事实、测试结果与漏洞证据，但不能对目标发起主动扫描或破坏性操作。"
+		return "\n\n【系统配置错误】当前子 Agent 缺少 read_write 运行时 Prompt；请检查 roles/system。"
 	case subagentModeExecute:
-		return "\n\n能力模式：主动测试。可以发起主动验证；deny、ask、allow 安全判断以设置中的拦截规则为唯一依据。"
+		return "\n\n【系统配置错误】当前子 Agent 缺少 execute 运行时 Prompt，平台拒绝执行主动测试；请检查 roles/system。"
 	default:
 		return ""
 	}
@@ -94,6 +102,10 @@ func subagentModeGuidance(ctx context.Context) string {
 // 只读模式据此拒绝写回，写回类工具在其他模式中允许使用（凭证与证据必须落库）。
 func projectMutatingTool(toolName string) bool {
 	name := strings.ToLower(strings.TrimSpace(toolName))
+	switch name {
+	case "project_prove_goal", "project_recheck_hypothesis", projectMissionControlToolName:
+		return true
+	}
 	for _, marker := range []string{
 		"upsert", "create", "update", "delete", "_report_", "complete", "start",
 		"plan", "import", "save", "write", "recompute", "sync",
@@ -110,6 +122,10 @@ func projectMutatingTool(toolName string) bool {
 // projectWritebackTool 判断工具是否是「把测试结果写回项目」的通道。
 func projectWritebackTool(toolName string) bool {
 	name := strings.ToLower(strings.TrimSpace(toolName))
+	switch name {
+	case "project_prove_goal", "project_recheck_hypothesis", "project_insert_assets":
+		return true
+	}
 	if !strings.HasPrefix(name, "project_") {
 		return false
 	}

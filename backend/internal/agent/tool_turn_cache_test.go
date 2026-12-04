@@ -36,7 +36,11 @@ func TestSemanticWriteKeyKeepsDifferentOutcomes(t *testing.T) {
 }
 
 func TestPlannerPlanningInvalidatesNoProgressCircuit(t *testing.T) {
-	for _, name := range []string{"project_plan_hypotheses", "planner_todo_update"} {
+	for _, name := range []string{
+		"project_plan_hypotheses",
+		planningDecisionToolName,
+		"planner_todo_update",
+	} {
 		if !isTurnWriteTool(name) {
 			t.Fatalf("%s 应归类为状态写操作，以便成功后解除熔断", name)
 		}

@@ -94,6 +94,27 @@ func (h *BusinessHandler) CreateProjectsBatch(c *gin.Context) {
 			})
 			continue
 		}
+		if mission, err := h.db.EnsureMissionForProject(
+			c.Request.Context(),
+			item.ID,
+			user.ID,
+		); err != nil {
+			log.Printf("batch create mission failed: project=%s err=%v", item.ID, err)
+		} else if mission != nil {
+			if _, eventErr := h.db.AppendMissionEvent(c.Request.Context(), database.MissionEvent{
+				MissionID:     mission.ID,
+				Kind:          "mission.created",
+				AggregateType: "project",
+				AggregateID:   item.ID,
+				Payload: map[string]interface{}{
+					"status": mission.Status,
+				},
+				DedupeKey:   "mission.created:" + mission.ID,
+				ProcessedAt: time.Now().UTC(),
+			}); eventErr != nil {
+				log.Printf("batch create mission event failed: mission=%s err=%v", mission.ID, eventErr)
+			}
+		}
 		if _, err := h.db.SyncProjectScopeAssets(
 			c.Request.Context(),
 			item.ID,

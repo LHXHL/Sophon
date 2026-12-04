@@ -128,6 +128,17 @@ async function logout() {
         </RouterLink>
         <RouterLink
           v-if="auth.hasPermission('asset:read')"
+          class="nav-fingerprints"
+          to="/asset-management/fingerprints"
+        >
+          <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M12 3v4M12 17v4M3 12h4M17 12h4" />
+            <circle cx="12" cy="12" r="4" />
+          </svg>
+          <span>{{ t('nav.fingerprints') }}</span>
+        </RouterLink>
+        <RouterLink
+          v-if="auth.hasPermission('asset:read')"
           class="nav-intel"
           to="/intel-collection"
         >

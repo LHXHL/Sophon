@@ -644,6 +644,7 @@ copy_release() {
     run_root mkdir -p "$backup_dir"
     run_root cp -a "${APP_ROOT}/backend" "$backup_dir/backend"
     run_root cp -a "${APP_ROOT}/frontend/dist" "$backup_dir/frontend-dist"
+    [[ -d "${APP_ROOT}/roles" ]] && run_root cp -a "${APP_ROOT}/roles" "$backup_dir/roles"
     [[ -f "${APP_ROOT}/config.yml" ]] && run_root cp -a "${APP_ROOT}/config.yml" "$backup_dir/config.yml"
     if [[ -f "${APP_ROOT}/data/sophon.db" ]]; then
       run_root cp -a "${APP_ROOT}/data/sophon.db" "$backup_dir/sophon.db"
@@ -659,7 +660,11 @@ copy_release() {
   run_root install -m 0755 "${BUILD_ROOT}/sophon-tool-runner" "${APP_ROOT}/backend/sophon-tool-runner"
   run_root install -m 0755 "${BUILD_ROOT}/sophon-process-supervisor" "${APP_ROOT}/backend/sophon-process-supervisor"
   run_root cp -a "$ROOT_DIR/frontend/dist/." "${APP_ROOT}/frontend/dist/"
-  for name in deploy roles skills tools customTools licenses; do
+  if [[ -d "$ROOT_DIR/roles" ]]; then
+    # Prompt YAML 是用户配置，升级时只补充缺失文件，绝不覆盖现有内容。
+    run_root cp -a -n "$ROOT_DIR/roles/." "${APP_ROOT}/roles/"
+  fi
+  for name in deploy skills tools customTools licenses; do
     run_root cp -a "$ROOT_DIR/${name}/." "${APP_ROOT}/${name}/"
   done
   run_root cp "${APP_ROOT}"/customTools/definitions/*.yaml "${APP_ROOT}/tools/"
@@ -741,11 +746,9 @@ install_third_tools() {
   info "安装本地可选 thirdTools..."
   if [[ "$ARCH" == "amd64" ]]; then
     extract_zip_binary "$ROOT_DIR/thirdTools/naabu_2.6.1_linux_amd64.zip" naabu "$target/naabu" || warn "未安装 naabu"
-    extract_zip_binary "$ROOT_DIR/thirdTools/httpx_1.12.0_linux_amd64.zip" httpx "$target/httpx" || warn "未安装 httpx"
     extract_zip_binary "$ROOT_DIR/thirdTools/katana_1.8.0_linux_amd64.zip" katana "$target/katana" || warn "未安装 katana"
   else
     extract_zip_binary "$ROOT_DIR/thirdTools/naabu_2.6.1_linux_arm64.zip" naabu "$target/naabu" || warn "未安装 naabu"
-    extract_zip_binary "$ROOT_DIR/thirdTools/httpx_1.12.0_linux_arm64.zip" httpx "$target/httpx" || warn "未安装 httpx"
     extract_zip_binary "$ROOT_DIR/thirdTools/katana_1.8.0_linux_arm64.zip" katana "$target/katana" || warn "未安装 katana"
   fi
 

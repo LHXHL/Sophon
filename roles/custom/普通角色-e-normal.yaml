@@ -1,0 +1,11 @@
+schema_version: 1
+id: role-normal
+kind: task_profile
+name: 普通角色
+description: 普通角色
+user_prompt: 普通提示词
+default_mode: auto
+enabled: true
+mandatory: false
+editable: true
+disableable: true

@@ -71,6 +71,41 @@ func TestProjectHypothesisPlannerWorkerFlow(t *testing.T) {
 	}
 }
 
+func TestPlanHypothesesReturnsPerInputBatchResults(t *testing.T) {
+	service, ctx := openProjectToolService(t, true)
+	now := time.Now().UTC()
+	if err := service.db.CreateAsset(ctx, database.Asset{
+		ID: "asset-batch-result", ProjectID: "project-tools", OwnerUserID: "user-1",
+		Name: "batch", Kind: "url", Value: "https://batch.example/",
+		Status: "active", CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	out, err := invokeProjectTool(t, service, ctx, "project_plan_hypotheses", map[string]interface{}{
+		"hypotheses_json": `[
+			{"asset_id":"asset-batch-result","dimension":"重复方向","technique":"one","rationale":"first","expected_evidence":"e1","priority":80},
+			{"asset_id":"asset-batch-result","dimension":"重复方向","technique":"two","rationale":"second","expected_evidence":"e2","priority":70}
+		]`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var result hypothesisBatchResult
+	if err := json.Unmarshal([]byte(out), &result); err != nil {
+		t.Fatalf("批量结果不是 JSON: %q err=%v", out, err)
+	}
+	if len(result.Results) != 2 ||
+		result.Results[0].Status != "committed" ||
+		result.Results[0].HypothesisID == "" ||
+		result.Results[1].Status != "not_attempted" ||
+		result.Results[1].Reason == "" {
+		t.Fatalf("逐项批量结果错误: %+v", result)
+	}
+	if result.Committed != 1 || result.NotAttempted != 1 || result.Uncertain != 0 {
+		t.Fatalf("批量计数错误: %+v", result)
+	}
+}
+
 func TestAuditHypothesisDAGStartsWithInventoryAndUnlocksByFacts(t *testing.T) {
 	service, ctx := openProjectToolService(t, true)
 	now := time.Now().UTC()
@@ -210,6 +245,67 @@ func TestAuditHypothesisDAGStartsWithInventoryAndUnlocksByFacts(t *testing.T) {
 	}
 }
 
+func TestPlannerHypothesisWriteRejectsChangedSnapshot(t *testing.T) {
+	service, ctx := openProjectToolService(t, true)
+	now := time.Now().UTC()
+	assetID := "asset-planning-conflict"
+	if err := service.db.CreateAsset(ctx, database.Asset{
+		ID: assetID, ProjectID: "project-tools", OwnerUserID: "user-1",
+		Name: "target", Kind: "url", Value: "https://target.example",
+		Status: "active", CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	lease, err := service.db.AcquirePlanningLease(
+		ctx,
+		"project-tools",
+		database.PlanningAssetScope(assetID),
+		"planner-conflict-test",
+		time.Minute,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	planningState := execctx.NewPlanningState(lease.ScopeKey, lease.Owner, lease.Version)
+	planningCtx := execctx.WithPlanningState(ctx, planningState)
+	if _, err := invokeProjectTool(t, service, planningCtx, "project_plan_hypotheses", map[string]interface{}{
+		"hypotheses_json": fmt.Sprintf(`[{
+			"asset_id":%q,
+			"dimension":"SQL 注入",
+			"technique":"time-based",
+			"rationale":"参数进入 SQL",
+			"expected_evidence":"稳定延时差异",
+			"priority":90
+		}]`, assetID),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.db.UpsertProjectFact(planningCtx, database.ProjectFact{
+		ID: "fact-planning-conflict", ProjectID: "project-tools", AssetID: assetID,
+		FactType: "general", Key: "state/changed", Value: "changed",
+		Summary: "规划期间出现新事实", Confidence: 90,
+		CreatedAt: now.Add(time.Second), UpdatedAt: now.Add(time.Second),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	output, err := invokeProjectTool(t, service, planningCtx, "project_plan_hypotheses", map[string]interface{}{
+		"hypotheses_json": fmt.Sprintf(`[{
+			"asset_id":%q,
+			"dimension":"响应头绕过",
+			"technique":"header",
+			"rationale":"基于新状态继续规划",
+			"expected_evidence":"绕过结果",
+			"priority":88
+		}]`, assetID),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(output, "planning_state_changed") {
+		t.Fatalf("快照变化后应返回规划冲突: %s", output)
+	}
+}
+
 func TestAuditFactReleaseDoesNotReopenAccessBlockedHypothesis(t *testing.T) {
 	service, ctx := openProjectToolService(t, true)
 	now := time.Now().UTC()
@@ -273,7 +369,7 @@ func TestAuditHypothesisRejectsInvalidDependencyKey(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("创建源码资产失败: %v", err)
 	}
-	_, err := invokeProjectTool(t, service, ctx, "project_plan_hypotheses", map[string]interface{}{
+	out, err := invokeProjectTool(t, service, ctx, "project_plan_hypotheses", map[string]interface{}{
 		"hypotheses_json": `[{
 			"asset_id":"asset-audit-invalid-key",
 			"dimension":"路由映射",
@@ -284,8 +380,17 @@ func TestAuditHypothesisRejectsInvalidDependencyKey(t *testing.T) {
 			"expected_evidence":"路由清单"
 		}]`,
 	})
-	if err == nil || !strings.Contains(err.Error(), "requires 无效") {
-		t.Fatalf("非法依赖 key 应被拒绝: %v", err)
+	if err != nil {
+		t.Fatalf("批量工具应返回逐项结果而不是整体错误: %v", err)
+	}
+	var result hypothesisBatchResult
+	if err := json.Unmarshal([]byte(out), &result); err != nil {
+		t.Fatalf("批量结果不是 JSON: %q err=%v", out, err)
+	}
+	if len(result.Results) != 1 ||
+		result.Results[0].Status != "not_attempted" ||
+		!strings.Contains(result.Results[0].Reason, "requires 无效") {
+		t.Fatalf("非法依赖 key 应逐项拒绝: %+v", result)
 	}
 }
 
@@ -466,7 +571,7 @@ func TestAuditInventoryPlanningIsPerAsset(t *testing.T) {
 	}
 }
 
-func TestAuditInventoryFactAutoRegistersProducerKey(t *testing.T) {
+func TestAuditInventoryFactRequiresDeclaredProducerKey(t *testing.T) {
 	service, ctx := openProjectToolService(t, true)
 	now := time.Now().UTC()
 	if err := service.db.CreateProjectGraphNode(ctx, database.GraphNode{
@@ -492,22 +597,15 @@ func TestAuditInventoryFactAutoRegistersProducerKey(t *testing.T) {
 		"body":       "Controller 路由与鉴权映射",
 		"evidence":   "javap 与源码映射",
 		"confidence": 95,
-	}); err != nil {
-		t.Fatalf("写入 Inventory Fact 失败: %v", err)
+	}); err == nil || !strings.Contains(err.Error(), "未声明产出") {
+		t.Fatalf("未声明 produces 的 Inventory Fact 必须被拒绝: %v", err)
 	}
 	hypothesis, err = service.db.GetProjectTestResultByID(ctx, "project-tools", hypothesis.ID)
 	if err != nil || hypothesis == nil {
 		t.Fatalf("读取 inventory hypothesis 失败: %+v err=%v", hypothesis, err)
 	}
-	found := false
-	for _, key := range hypothesis.Produces {
-		if key == "infra/route/inventory" {
-			found = true
-			break
-		}
-	}
-	if !found {
-		t.Fatalf("实际产出的 Fact key 未登记到 produces: %+v", hypothesis.Produces)
+	if len(hypothesis.Produces) != 0 {
+		t.Fatalf("实际写入不能反向篡改 produces 声明: %+v", hypothesis.Produces)
 	}
 }
 
@@ -926,10 +1024,20 @@ func TestProjectPlanHypothesesRejectsUnscopedAuditWithoutSourceInput(t *testing.
 	}); err != nil {
 		t.Fatalf("创建已有资产失败: %v", err)
 	}
-	if _, err := invokeProjectTool(t, service, ctx, "project_plan_hypotheses", map[string]interface{}{
+	out, err := invokeProjectTool(t, service, ctx, "project_plan_hypotheses", map[string]interface{}{
 		"hypotheses_json": `[{"dimension":"无归属审计","technique":"source-review"}]`,
-	}); err == nil || !strings.Contains(err.Error(), "asset_id 不能为空") {
-		t.Fatalf("没有源码输入时不应接受无归属假设: %v", err)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var result hypothesisBatchResult
+	if err := json.Unmarshal([]byte(out), &result); err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Results) != 1 ||
+		result.Results[0].Status != "not_attempted" ||
+		!strings.Contains(result.Results[0].Reason, "asset_id 不能为空") {
+		t.Fatalf("没有源码输入时不应接受无归属假设: %+v", result)
 	}
 }
 
@@ -1053,7 +1161,7 @@ func TestUploadHypothesisRejectsBundledHandlers(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("创建资产失败: %v", err)
 	}
-	_, err := invokeProjectTool(t, service, ctx, "project_plan_hypotheses", map[string]interface{}{
+	out, err := invokeProjectTool(t, service, ctx, "project_plan_hypotheses", map[string]interface{}{
 		"hypotheses_json": `[{
 			"asset_id":"asset-upload-split",
 			"dimension":"文件上传/覆盖写",
@@ -1063,8 +1171,17 @@ func TestUploadHypothesisRejectsBundledHandlers(t *testing.T) {
 			"priority":90
 		}]`,
 	})
-	if err == nil || !strings.Contains(err.Error(), "单独建立假设") {
-		t.Fatalf("多个高风险上传入口应被拒绝合并: %v", err)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var result hypothesisBatchResult
+	if err := json.Unmarshal([]byte(out), &result); err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Results) != 1 ||
+		result.Results[0].Status != "not_attempted" ||
+		!strings.Contains(result.Results[0].Reason, "单独建立假设") {
+		t.Fatalf("多个高风险上传入口应被拒绝合并: %+v", result)
 	}
 }
 

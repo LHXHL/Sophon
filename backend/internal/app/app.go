@@ -17,6 +17,7 @@ import (
 	"sophon/internal/auth"
 	"sophon/internal/config"
 	"sophon/internal/database"
+	fingerprintpkg "sophon/internal/fingerprint"
 	"sophon/internal/handler"
 	knowledgepkg "sophon/internal/knowledge"
 	"sophon/internal/mcpclient"
@@ -55,6 +56,16 @@ func New(cfg config.Config) (*App, error) {
 	if err != nil {
 		return nil, err
 	}
+	httpObservationCleanupCtx, httpObservationCleanupCancel := context.WithTimeout(
+		context.Background(),
+		10*time.Second,
+	)
+	if removed, cleanupErr := db.PurgeExpiredHTTPObservations(httpObservationCleanupCtx); cleanupErr != nil {
+		log.Printf("http observation cleanup: %v", cleanupErr)
+	} else if removed > 0 {
+		log.Printf("http observation cleanup: 已清理 %d 条过期观测", removed)
+	}
+	httpObservationCleanupCancel()
 	recoverInterruptedAgentRuns(context.Background(), db)
 	if paused, err := db.PauseRunningCampaigns(context.Background()); err != nil {
 		log.Printf("campaign recovery: %v", err)
@@ -179,6 +190,27 @@ func New(cfg config.Config) (*App, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	agentRoleRegistry := agentrolepkg.NewRegistry(cfg.RolesDir, db)
+	if err := agentRoleRegistry.Initialize(context.Background()); err != nil {
+		log.Printf("agent role registry: %v", err)
+	}
+	agentService.SetAgentRoleRegistry(agentRoleRegistry)
+	fingerprintService, err := fingerprintpkg.New(filepath.Join(cfg.DataDir, "fingerprints"))
+	if err != nil {
+		_ = mcpManager.Close()
+		_ = db.Close()
+		return nil, fmt.Errorf("create fingerprint service: %w", err)
+	}
+	seededFingerprints, err := fingerprintService.SeedBundledDefaults()
+	if err != nil {
+		_ = mcpManager.Close()
+		_ = db.Close()
+		return nil, fmt.Errorf("seed fingerprint defaults: %w", err)
+	}
+	if seededFingerprints {
+		log.Printf("fingerprint defaults: 已写入内置初始指纹库")
+	}
+	agentService.SetFingerprintService(fingerprintService)
 	catalogClient, err := cfg.Proxy.HTTPClient(5 * time.Minute)
 	if err != nil {
 		return nil, fmt.Errorf("create Tool Catalog HTTP client: %w", err)
@@ -266,6 +298,7 @@ func New(cfg config.Config) (*App, error) {
 		chatUploadsDir,
 		storageService,
 	)
+	chatHandler.SetAgentRoleRegistry(agentRoleRegistry)
 	governanceHandler := handler.NewGovernanceHandler(db)
 	businessHandler := handler.NewBusinessHandler(
 		db,
@@ -277,6 +310,7 @@ func New(cfg config.Config) (*App, error) {
 		agentService,
 		chatHandler,
 	)
+	fingerprintHandler := handler.NewFingerprintHandler(db, fingerprintService, agentService)
 	settingsHandler := handler.NewSettingsHandler(cfg, db, knowledgeService, agentService, taskManager)
 	intelCollectionHandler := handler.NewIntelCollectionHandler(db, agentService)
 	interceptHandler := handler.NewInterceptHandler(db)
@@ -289,6 +323,7 @@ func New(cfg config.Config) (*App, error) {
 		storageService.ArtifactRoot(),
 	)
 	agentRoleHandler := handler.NewAgentRoleHandler(db, cfg.SkillsDir)
+	agentRoleHandler.SetAgentRoleRegistry(agentRoleRegistry)
 	mcpHandler := handler.NewMCPHandler(db, mcpManager, toolsDirectory(cfg), agentService, toolCatalog)
 	projectHandler := handler.NewProjectHandler(db, taskManager, storageService, agentService, agentService)
 	storageHandler := handler.NewStorageHandler(storageService, cfg.ConfigPath)
@@ -430,6 +465,11 @@ func New(cfg config.Config) (*App, error) {
 	protected.DELETE("/projects/:id/facts/:factId", businessHandler.DeleteProjectFact)
 	protected.GET("/projects/:id/summary", projectHandler.Summary)
 	protected.GET("/projects/:id/coverage", projectHandler.Coverage)
+	protected.GET("/projects/:id/mission", projectHandler.GetMission)
+	protected.GET("/projects/:id/mission/events", projectHandler.ListMissionEvents)
+	protected.GET("/projects/:id/task-memory", projectHandler.ListTaskMemory)
+	protected.GET("/projects/:id/task-memory/:taskKey", projectHandler.GetTaskMemory)
+	protected.GET("/projects/:id/task-memory/:taskKey/history", projectHandler.ListTaskMemoryHistory)
 	protected.GET("/projects/:id/asset-overview", projectHandler.ListAssetOverview)
 	protected.GET("/projects/:id/evidence-gaps", projectHandler.ListEvidenceGaps)
 	protected.GET("/projects/:id/asset-work", projectHandler.ListAssetWork)
@@ -466,7 +506,17 @@ func New(cfg config.Config) (*App, error) {
 
 	protected.POST("/assets", businessHandler.CreateAsset)
 	protected.GET("/assets", businessHandler.ListAssets)
+	protected.GET("/assets/fingerprint-options", businessHandler.ListAssetFingerprintOptions)
 	protected.GET("/assets/:id/screenshot", businessHandler.AssetScreenshot)
+	protected.GET("/fingerprints", fingerprintHandler.List)
+	protected.POST("/fingerprints", fingerprintHandler.Create)
+	protected.PUT("/fingerprints/:name", fingerprintHandler.Update)
+	protected.DELETE("/fingerprints/:name", fingerprintHandler.Delete)
+	protected.POST("/fingerprints/import", fingerprintHandler.Import)
+	protected.GET("/fingerprints/export", fingerprintHandler.Export)
+	protected.POST("/fingerprints/test", fingerprintHandler.Test)
+	protected.POST("/fingerprints/rematch", fingerprintHandler.StartRematch)
+	protected.GET("/fingerprints/rematch", fingerprintHandler.RematchStatus)
 	protected.GET("/assets/:id/delete-impact", businessHandler.AssetDeleteImpact)
 	protected.PUT("/assets/:id", businessHandler.UpdateAsset)
 	protected.DELETE("/assets/:id", businessHandler.DeleteAsset)
@@ -797,6 +847,20 @@ func (a *App) cleanupExpiredSessions(ctx context.Context) {
 		}
 		if deleted > 0 {
 			log.Printf("session cleanup: 已清理 %d 个过期会话", deleted)
+		}
+		pruneCtx, pruneCancel := context.WithTimeout(ctx, 10*time.Second)
+		pruned, pruneErr := a.db.PruneProcessedMissionEvents(
+			pruneCtx,
+			time.Now().UTC().Add(-30*24*time.Hour),
+			5000,
+		)
+		pruneCancel()
+		if pruneErr != nil {
+			if ctx.Err() == nil {
+				log.Printf("mission event cleanup: %v", pruneErr)
+			}
+		} else if pruned > 0 {
+			log.Printf("mission event cleanup: 已清理 %d 条过期事件", pruned)
 		}
 	}
 	cleanup()

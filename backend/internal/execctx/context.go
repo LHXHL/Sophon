@@ -22,11 +22,45 @@ type workProfileKey struct{}
 type subagentKey struct{}
 type progressKey struct{}
 type zhiziStateKey struct{}
+type planningStateKey struct{}
 
 type ZhiziRuntimeState struct {
 	Enabled     bool
 	Active      bool
 	Unavailable bool
+}
+
+type PlanningState struct {
+	mu       sync.Mutex
+	ScopeKey string
+	Owner    string
+	Version  int
+}
+
+func NewPlanningState(scopeKey, owner string, version int) *PlanningState {
+	return &PlanningState{
+		ScopeKey: strings.TrimSpace(scopeKey),
+		Owner:    strings.TrimSpace(owner),
+		Version:  version,
+	}
+}
+
+func (s *PlanningState) Snapshot() (scopeKey string, owner string, version int) {
+	if s == nil {
+		return "", "", -1
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.ScopeKey, s.Owner, s.Version
+}
+
+func (s *PlanningState) SetVersion(version int) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.Version = version
+	s.mu.Unlock()
 }
 
 // ProgressFunc forwards a child-agent event to the active run stream.
@@ -147,6 +181,15 @@ func WithSubagent(ctx context.Context, info SubagentInfo) context.Context {
 	info.AllowedSkills = append([]string(nil), info.AllowedSkills...)
 	info.RequiredSkills = append([]string(nil), info.RequiredSkills...)
 	return context.WithValue(ctx, subagentKey{}, info)
+}
+
+func WithPlanningState(ctx context.Context, state *PlanningState) context.Context {
+	return context.WithValue(ctx, planningStateKey{}, state)
+}
+
+func PlanningStateFromContext(ctx context.Context) (*PlanningState, bool) {
+	state, ok := ctx.Value(planningStateKey{}).(*PlanningState)
+	return state, ok && state != nil
 }
 
 // Subagent 返回当前子 Agent 信息，非子 Agent 上下文返回 false。

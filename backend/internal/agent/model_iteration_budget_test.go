@@ -94,6 +94,70 @@ func TestModelIterationBudgetWithToolsSharesState(t *testing.T) {
 	}
 }
 
+func TestModelIterationBudgetInjectsTaskMemoryCheckpointGuard(t *testing.T) {
+	base := &recordingModel{}
+	budget := wrapModelIterationBudget(base, newModelIterationBudget(200))
+	ctx := context.Background()
+	for i := 1; i <= 100; i++ {
+		if _, err := budget.Generate(ctx, []*schema.Message{schema.UserMessage("continue")}); err != nil {
+			t.Fatalf("第 %d 次调用失败: %v", i, err)
+		}
+	}
+	if !inputContains(base.inputs[99], "任务工作记忆守卫") ||
+		!inputContains(base.inputs[99], "task_checkpoint_write") {
+		t.Fatal("第 100 轮应注入任务记忆检查点守卫")
+	}
+	if _, err := budget.Generate(ctx, []*schema.Message{schema.UserMessage("continue")}); err != nil {
+		t.Fatal(err)
+	}
+	if inputContains(base.inputs[100], "任务工作记忆守卫") {
+		t.Fatal("检查点守卫不应在非触发轮重复注入")
+	}
+	for i := 102; i <= 160; i++ {
+		if _, err := budget.Generate(ctx, []*schema.Message{schema.UserMessage("continue")}); err != nil {
+			t.Fatalf("第 %d 次调用失败: %v", i, err)
+		}
+	}
+	if !inputContains(base.inputs[159], "任务工作记忆守卫") {
+		t.Fatal("迭代预算达到 80% 时应再次注入检查点守卫")
+	}
+}
+
+func TestModelIterationBudgetFinalWarningSuppressesCheckpointToolDemand(t *testing.T) {
+	base := &recordingModel{}
+	state := newModelIterationBudget(2)
+	state.warnAt = 2
+	state.checkpointAt = 2
+	hookCalls := 0
+	state.SetCheckpointHook(func(_ context.Context, call int) error {
+		hookCalls++
+		if call != 2 {
+			t.Fatalf("检查点钩子轮次错误: %d", call)
+		}
+		return nil
+	})
+	budget := wrapModelIterationBudget(base, state)
+	for i := 1; i <= 2; i++ {
+		if _, err := budget.Generate(
+			context.Background(),
+			[]*schema.Message{schema.UserMessage("continue")},
+		); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if hookCalls != 1 {
+		t.Fatalf("最终提醒触发时仍应保存一次自动检查点，实际 %d", hookCalls)
+	}
+	lastInput := base.inputs[len(base.inputs)-1]
+	if !inputContains(lastInput, "系统预算提醒") ||
+		!inputContains(lastInput, "不调用新工具") {
+		t.Fatal("最终提醒应在预算结束前注入")
+	}
+	if inputContains(lastInput, "task_checkpoint_write") {
+		t.Fatal("最终提醒不能同时要求调用任务记忆工具")
+	}
+}
+
 func inputContains(input []*schema.Message, want string) bool {
 	for _, message := range input {
 		if message != nil && strings.Contains(message.Content, want) {

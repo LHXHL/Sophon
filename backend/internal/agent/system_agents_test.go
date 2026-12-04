@@ -95,14 +95,14 @@ func TestSystemAgentRolesSeedCanonicalIdentityAndPrompt(t *testing.T) {
 		{SystemDeepPathPlannerID, SystemDeepPathPlannerName, deepPathPlannerAgentPrompt},
 		{SystemDeepPathWorkerID, SystemDeepPathWorkerName, deepPathWorkerAgentPrompt},
 	} {
-		got := service.systemAgentPrompt(ctx, expected.id, expected.name, "fallback")
+		got := service.systemAgentPrompt(ctx, expected.id, expected.name)
 		if got != expected.prompt {
 			t.Fatalf("%s 运行时 Prompt 不一致: %q", expected.name, got)
 		}
 	}
 }
 
-func TestEditableVulnerabilityReviewerPromptPersists(t *testing.T) {
+func TestSystemAgentDatabaseCacheRefreshesFromYAML(t *testing.T) {
 	db, err := database.Open(filepath.Join(t.TempDir(), "editable-reviewer.db"))
 	if err != nil {
 		t.Fatalf("打开数据库失败: %v", err)
@@ -131,13 +131,13 @@ func TestEditableVulnerabilityReviewerPromptPersists(t *testing.T) {
 	if err != nil {
 		t.Fatalf("读取更新后的漏洞审核失败: %v", err)
 	}
-	if stored.Description != role.Description ||
-		stored.Prompt != role.Prompt ||
-		stored.Icon != role.Icon ||
-		stored.DefaultMode != "deep" ||
-		stored.Enabled ||
+	if stored.Description == role.Description ||
+		stored.Prompt != vulnerabilityReviewerPrompt ||
+		stored.Icon == role.Icon ||
+		stored.DefaultMode != "auto" ||
+		!stored.Enabled ||
 		!stored.Builtin {
-		t.Fatalf("可编辑、可停用漏洞审核角色未正确持久化: %+v", stored)
+		t.Fatalf("系统 Agent 数据库缓存未按 YAML 刷新: %+v", stored)
 	}
 	if !SystemAgentEditableForRole(*stored) {
 		t.Fatalf("漏洞审核角色应标记为可编辑")
@@ -182,7 +182,7 @@ func TestVulnerabilityReviewerPromptUpgradesLegacySixCategorySeed(t *testing.T) 
 	}
 }
 
-func TestVulnerabilityWriterPromptSeedUpgradePreservesCustomization(t *testing.T) {
+func TestSystemAgentDatabasePromptIsReplacedByYAMLSource(t *testing.T) {
 	db, err := database.Open(filepath.Join(t.TempDir(), "vulnerability-writer-prompt.db"))
 	if err != nil {
 		t.Fatalf("打开数据库失败: %v", err)
@@ -214,7 +214,7 @@ func TestVulnerabilityWriterPromptSeedUpgradePreservesCustomization(t *testing.T
 		t.Fatalf("旧版 Prompt 未升级: %+v err=%v", upgraded, err)
 	}
 
-	customPrompt := vulnerabilityWriterPrompt + "\n\n自定义补充：仅整理已验证证据。"
+	customPrompt := vulnerabilityWriterPrompt + "\n\n数据库临时补充不应生效。"
 	upgraded.Prompt = customPrompt
 	if err := db.UpdateAgentRole(ctx, *upgraded); err != nil {
 		t.Fatalf("写入自定义 Prompt 失败: %v", err)
@@ -223,8 +223,8 @@ func TestVulnerabilityWriterPromptSeedUpgradePreservesCustomization(t *testing.T
 		t.Fatalf("再次初始化失败: %v", err)
 	}
 	preserved, err := db.GetAgentRole(ctx, SystemVulnerabilityWriterID)
-	if err != nil || preserved.Prompt != customPrompt {
-		t.Fatalf("自定义 Prompt 不应被覆盖: %+v err=%v", preserved, err)
+	if err != nil || preserved.Prompt != vulnerabilityWriterPrompt {
+		t.Fatalf("数据库 Prompt 应被 YAML 来源替换: %+v err=%v", preserved, err)
 	}
 }
 
@@ -343,7 +343,7 @@ func TestSystemAgentRolesDoNotTreatLegacyNameAsSystem(t *testing.T) {
 	}
 }
 
-func TestSystemAgentRolesPersistBuiltinAndRestoreDeletedRole(t *testing.T) {
+func TestSystemAgentRolesRestoreDeletedRoleFromYAML(t *testing.T) {
 	db, err := database.Open(filepath.Join(t.TempDir(), "system-agent-restore.db"))
 	if err != nil {
 		t.Fatalf("打开数据库失败: %v", err)
@@ -369,8 +369,11 @@ func TestSystemAgentRolesPersistBuiltinAndRestoreDeletedRole(t *testing.T) {
 		t.Fatalf("修复系统角色失败: %v", err)
 	}
 	role, err := db.GetAgentRole(ctx, SystemMissionPolicyAgentID)
-	if err != nil || !role.Builtin || !role.Enabled || role.Prompt != missionPolicyAgentPrompt {
-		t.Fatalf("系统角色 builtin 或 Prompt 基线未持久化: %+v err=%v", role, err)
+	if err != nil || !role.Builtin || !role.Enabled ||
+		role.Prompt != missionPolicyAgentPrompt ||
+		role.Description == "旧描述" ||
+		role.Icon == "x" {
+		t.Fatalf("系统角色应从 YAML 刷新身份和 Prompt: %+v err=%v", role, err)
 	}
 	role.Prompt = "再次篡改"
 	if err := db.UpdateAgentRole(ctx, *role); err != nil {
@@ -384,7 +387,7 @@ func TestSystemAgentRolesPersistBuiltinAndRestoreDeletedRole(t *testing.T) {
 	}
 	restored, err := db.GetAgentRole(ctx, SystemMissionPolicyAgentID)
 	if err != nil || !restored.Builtin || !restored.Enabled || restored.Prompt != missionPolicyAgentPrompt {
-		t.Fatalf("软删除系统角色未完整恢复: %+v err=%v", restored, err)
+		t.Fatalf("软删除系统角色应按 YAML 恢复: %+v err=%v", restored, err)
 	}
 }
 
@@ -400,18 +403,20 @@ func TestDeepPathAgentPromptsContainOperationalContracts(t *testing.T) {
 			phrases: []string{
 				"任务图变化时被频繁唤醒",
 				"硬底线",
-				"允许产出 0 个假设",
-				"project_prove_goal",
-				"project_plan_hypotheses",
+				"PlanningBrief",
+				"project_submit_planning_decision",
+				"candidate_directions",
 				"asset_id",
-				"parent_ids",
-				"dimension",
-				"technique",
-				"rationale",
+				"objective",
+				"why_now",
 				"expected_evidence",
 				"priority",
 				"required",
-				"Planner 不做执行",
+				"auto_followup",
+				"analysis_phase",
+				"planning_brief_state_version",
+				"read_only",
+				"能力模式",
 				"本轮 planning_task 如下",
 			},
 		},
@@ -504,15 +509,13 @@ func TestRetestAgentPromptContainsRequiredOutputContract(t *testing.T) {
 }
 
 func TestPlannerAndWorkerPreferPreloadedContext(t *testing.T) {
-	for name, prompt := range map[string]string{
-		"planner": deepPathPlannerAgentPrompt,
-		"worker":  deepPathWorkerAgentPrompt,
-	} {
-		if !strings.Contains(prompt, "状态包") {
-			t.Fatalf("%s Prompt 未要求优先使用预加载态势: %s", name, prompt)
-		}
+	if !strings.Contains(deepPathPlannerAgentPrompt, "PlanningBrief") {
+		t.Fatalf("Planner Prompt 未要求优先使用 PlanningBrief")
 	}
-	if !strings.Contains(deepPathPlannerAgentPrompt, "按需查询") {
+	if !strings.Contains(deepPathWorkerAgentPrompt, "状态包") {
+		t.Fatalf("Worker Prompt 未要求优先使用预加载态势")
+	}
+	if !strings.Contains(deepPathPlannerAgentPrompt, "按需调用") {
 		t.Fatalf("Planner Prompt 未要求按需查询缺失信息")
 	}
 	if !strings.Contains(deepPathPlannerAgentPrompt, "不重复全量查询") {
@@ -556,11 +559,28 @@ func TestPlannerOwnsFindingFollowUpDecision(t *testing.T) {
 		"系统不会为你预生成默认后续任务",
 		"应停止派生",
 		"空值、单值、批量和有限枚举分别计算",
-		"预算耗尽表示暂停和恢复",
-		"新增假设前，必须确认当前资产的完整态势",
+		"预算耗尽时选择 wait 或 stop",
+		"PlanningBrief",
+		"选择 complete 时",
+		"project_submit_planning_decision",
+		"不要生成 Hypothesis ID、Fact key、coverage key",
+		"priority、required、auto_followup 是不同概念",
+		"closed_directions",
+		"planning_brief_state_version",
+		"wait/stop/complete 不提供 candidate_directions",
 	} {
 		if !strings.Contains(deepPathPlannerAgentPrompt, phrase) {
 			t.Fatalf("Planner Prompt 缺少 Finding 后续判断规则 %q", phrase)
+		}
+	}
+	for _, legacy := range []string{
+		"project_plan_hypotheses",
+		"requires/produces",
+		"planning_state_changed",
+		"planning_lease_lost",
+	} {
+		if strings.Contains(deepPathPlannerAgentPrompt, legacy) {
+			t.Fatalf("Planner Prompt 不应继续暴露低层机制 %q", legacy)
 		}
 	}
 }
